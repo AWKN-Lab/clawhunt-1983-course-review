@@ -15,9 +15,11 @@ POST: auth context -> actor_id (else 401/403) -> enrollment exists
 PUT: auth context -> enrollment exists -> eligibility
   -> review exists (else 404) -> version check (PUT body must carry
   the version read from GET; missing -> 400, stale -> 409
-  ACAD_REVIEW_CONFLICT) -> edit window (once, within 24h, else 409)
-  -> payload validation -> re-scan sensitive words -> emit event,
-  recompute summary. A successful PUT bumps version by 1.
+  ACAD_REVIEW_CONFLICT; already edited -> 409 ACAD_REVIEW_CONFLICT
+  even with the fresh version, M21) -> edit window (within 24h,
+  else 409) -> payload validation -> re-scan sensitive words ->
+  emit event, recompute summary. A successful PUT bumps version
+  by 1 and sets edit_count to 1.
 GET: auth context -> enrollment exists -> eligibility
   -> review exists (else 404).
 
@@ -33,12 +35,15 @@ write never leaves a half-written review behind. This lock only
 serialises one process; the production guarantee is the database
 unique index plus transaction in src/production.py. Concurrent edits
 are guarded by optimistic locking: every review carries a version
-(starts at 1, +1 per successful PUT), the PUT body must carry the
-version the caller read, and a stale version is rejected with 409
-ACAD_REVIEW_CONFLICT -- the sample check (guard.check_version)
-mirrors the production conditional UPDATE in
-src/production.py, which only writes when the stored version still
-equals the caller's version.
+(starts at 1, +1 per successful PUT) and an edit_count (0, set to 1
+by the one successful PUT), the PUT body must carry the version the
+caller read, a stale version is rejected with 409
+ACAD_REVIEW_CONFLICT, and a second edit is rejected with the same
+409 even when the caller carries the fresh version (M21) -- the
+sample check (guard.check_version) mirrors the production
+conditional UPDATE in src/production.py, which only writes when the
+stored version still equals the caller's version AND the stored
+edit_count is still 0.
 """
 from __future__ import annotations
 
@@ -133,9 +138,14 @@ def update_review(store, enrollment_id: str, auth, now, payload: dict,
     with store.write_lock:
         # Optimistic lock first: a stale writer gets 409
         # ACAD_REVIEW_CONFLICT even when the edit window has also
-        # closed. A non-dict payload leaves expected_version None,
-        # which check_version rejects with 400; check_payload below
-        # raises the same 400 for a non-dict payload.
+        # closed, and an already-edited review gets the same 409
+        # even when the caller carries the fresh version just
+        # re-read from GET (M21: check_version enforces both the
+        # version match and edit_count = 0, mirroring the
+        # production conditional UPDATE). A non-dict payload leaves
+        # expected_version None, which check_version rejects with
+        # 400; check_payload below raises the same 400 for a
+        # non-dict payload.
         expected_version = (payload.get("version")
                             if isinstance(payload, dict) else None)
         guard.check_version(review, expected_version)

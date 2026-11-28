@@ -87,28 +87,37 @@ def check_duplicate(store, enrollment_id: str):
 
 
 def check_edit_window(review, now: datetime):
-    """PUT is allowed once, within 24 hours after submission."""
-    if review["edit_count"] >= 1:
-        raise ReviewError(409, "ACAD_REVIEW_ALREADY_EDITED",
-                          "a review can only be edited once")
+    """PUT is allowed within 24 hours after submission.
+
+    Only the time bound lives here. The once-only rule is enforced
+    by check_version (M21): a review whose edit_count is already 1
+    is rejected there with 409 ACAD_REVIEW_CONFLICT before this
+    time check runs, mirroring the production conditional UPDATE
+    (WHERE ... AND edit_count = 0). The edit_count branch that
+    used to live here (409 ACAD_REVIEW_ALREADY_EDITED) is retired:
+    one enforcement point, one error code, the same as production.
+    """
     if now > review["submitted_at"] + timedelta(hours=EDIT_WINDOW_HOURS):
         raise ReviewError(409, "ACAD_REVIEW_EDIT_WINDOW_CLOSED",
                           "edit window closed 24 hours after submission")
 
 
 def check_version(review, expected_version):
-    """Optimistic-lock check for PUT (M17).
+    """Optimistic-lock check for PUT (M17) plus the one-edit rule (M21).
 
     expected_version is the version the caller read: GET returns the
     current version and the PUT body must carry it. Missing or
-    non-integer -> 400; stale (not equal to the stored version) ->
-    409 ACAD_REVIEW_CONFLICT, and the stored review is left
-    untouched. The check runs before the edit-window check, so a
-    stale writer gets the conflict even when the edit window has
-    also closed; the caller re-reads and retries with the new
-    version. In production the same rule is one conditional UPDATE
-    (see src/production.py): WHERE id = :id AND version = :version,
-    rowcount 0 means conflict.
+    non-integer -> 400; already edited (edit_count >= 1) -> 409
+    ACAD_REVIEW_CONFLICT even when the caller carries the fresh
+    version just re-read from GET -- a fresh version does not reopen
+    the edit; stale (not equal to the stored version) -> 409
+    ACAD_REVIEW_CONFLICT, and the stored review is left untouched.
+    The edit_count check runs before the edit-window check, so a
+    second edit gets the conflict even when it is still inside the
+    24-hour window; the caller cannot retry a second edit. In
+    production the same rule is one conditional UPDATE (see
+    src/production.py): WHERE id = :id AND version = :version AND
+    edit_count = 0, rowcount 0 means conflict.
     """
     if (isinstance(expected_version, bool)
             or not isinstance(expected_version, int)):
@@ -117,6 +126,10 @@ def check_version(review, expected_version):
     if expected_version < 1:
         raise ReviewError(400, "ACAD_REVIEW_INVALID_INPUT",
                           "version must be at least 1")
+    if review["edit_count"] >= 1:
+        raise ReviewError(409, "ACAD_REVIEW_CONFLICT",
+                          "review was already edited once; "
+                          "a review can only be edited once")
     if expected_version != review["version"]:
         raise ReviewError(409, "ACAD_REVIEW_CONFLICT",
                           "review was modified by another transaction; "

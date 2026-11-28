@@ -24,16 +24,21 @@ application check:
 3. The application-level duplicate check (guard.check_duplicate)
    stays as a fast-path pre-check only; the unique index is the
    enforcement that survives concurrent writers.
-4. Optimistic locking for concurrent edits (M17): the reviews table
-   carries a version integer (default 1, see VERSION_DDL /
-   migrations/002_reviews_version.sql). update_review_tx below is
-   one conditional UPDATE -- it only writes when the stored version
-   still equals the version the caller read, and bumps version by 1
-   in the same statement. rowcount 0 means another transaction
-   already modified the row: roll back and return 409
+4. Optimistic locking for concurrent edits (M17) plus the one-edit
+   rule (M21): the reviews table carries a version integer
+   (default 1, see VERSION_DDL / migrations/002_reviews_version.sql).
+   update_review_tx below is one conditional UPDATE -- it only
+   writes when the stored version still equals the version the
+   caller read AND the review has not been edited yet
+   (edit_count = 0), and bumps version by 1 in the same statement.
+   rowcount 0 means another transaction already modified the row,
+   or the review was already edited once: roll back and return 409
    ACAD_REVIEW_CONFLICT, the stored row untouched. A plain mutate +
    flush + commit without the condition (the pre-M17 shape) lets two
-   concurrent transactions both succeed and lose an update.
+   concurrent transactions both succeed and lose an update; a
+   version-only condition (the pre-M21 shape) still accepts a second
+   edit once the caller re-reads the fresh version, so edit_count
+   must be part of the same atomic condition.
 
 insert_review_tx / update_review_tx below are the production
 pattern, written against a SQLAlchemy Session interface. The tests
@@ -99,22 +104,31 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_reviews_user_course
     ON reviews (user_id, course_id);
 """
 
-# Optimistic lock for concurrent edits (M17). Keep byte-identical to
-# migrations/002_reviews_version.sql (a test enforces this, as with
-# REVIEWS_DDL / 001).
-VERSION_DDL = """-- S6-ACAD-030 optimistic lock for concurrent edits (M17).
+# Optimistic lock for concurrent edits (M17) plus the one-edit rule
+# (M21). Keep byte-identical to migrations/002_reviews_version.sql
+# (a test enforces this, as with REVIEWS_DDL / 001).
+VERSION_DDL = """-- S6-ACAD-030 optimistic lock for concurrent edits (M17) and the
+-- one-edit rule (M21).
 -- PostgreSQL 16. Alembic migration file:
 -- migrations/002_reviews_version.sql
 -- Production update is one conditional UPDATE (see
 -- UPDATE_REVIEW_SQL below): the row is only written when its stored
--- version still equals the version the caller read; rowcount 0
--- means another transaction already modified the row: roll back
--- and return 409 ACAD_REVIEW_CONFLICT, the stored row untouched.
+-- version still equals the version the caller read AND the review
+-- has not been edited yet (edit_count = 0); rowcount 0 means
+-- another transaction already modified the row, or the review was
+-- already edited once: roll back and return 409
+-- ACAD_REVIEW_CONFLICT, the stored row untouched.
 ALTER TABLE reviews ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1;
 """
 
 # One conditional UPDATE: set the new field values and bump version
-# by 1, only when the stored version still equals the caller's.
+# by 1, only when the stored version still equals the caller's AND
+# the review has not been edited yet (M21: edit_count = 0). The
+# version-only condition (pre-M21) still accepted a second edit
+# once the caller re-read the fresh version, so edit_count is part
+# of the same atomic condition; there is exactly one SQL definition
+# for this update (this constant), and update_review_tx executes
+# this constant -- no second copy of the condition exists.
 UPDATE_REVIEW_SQL = (
     "UPDATE reviews SET rating_overall = :rating_overall, "
     "rating_content = :rating_content, "
@@ -123,7 +137,7 @@ UPDATE_REVIEW_SQL = (
     "comment = :comment, tags = :tags, is_anonymous = :is_anonymous, "
     "status = :status, edited_at = :edited_at, edit_count = :edit_count, "
     "version = version + 1 "
-    "WHERE id = :id AND version = :version"
+    "WHERE id = :id AND version = :version AND edit_count = 0"
 )
 
 _UPDATE_FIELDS = ("rating_overall", "rating_content", "rating_instructor",
@@ -178,14 +192,18 @@ def update_review_tx(session, review_row, mutate, expected_version):
     current version; the PUT body carries it). mutate(review_row)
     performs the field changes in memory; the conditional UPDATE
     then persists them only if the stored version still equals
-    expected_version, bumping version by 1 in the same statement.
-    Two concurrent transactions cannot both succeed: the second
-    sees rowcount 0, rolls back and gets an explicit 409
+    expected_version AND the stored edit_count is still 0 (M21:
+    one edit only -- a re-read fresh version does not reopen the
+    edit), bumping version by 1 in the same statement. Two
+    concurrent transactions cannot both succeed: the second sees
+    rowcount 0, rolls back and gets an explicit 409
     ACAD_REVIEW_CONFLICT, and the stored row keeps the winner's
-    values. On any failure the transaction is rolled back, the
-    in-memory row is restored to its previous values (so a failed
-    edit never bumps version), and the original error propagates
-    (or the explicit 409 for a conflict).
+    values. A second edit after a successful first edit also sees
+    rowcount 0 (stored edit_count is already 1) and gets the same
+    409, the stored row untouched. On any failure the transaction
+    is rolled back, the in-memory row is restored to its previous
+    values (so a failed edit never bumps version), and the original
+    error propagates (or the explicit 409 for a conflict).
     """
     snapshot = {f: _field(review_row, f) for f in _UPDATE_FIELDS}
     snapshot["version"] = _field(review_row, "version")

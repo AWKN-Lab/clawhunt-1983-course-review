@@ -171,13 +171,20 @@ def test_ac4_second_put_returns_409():
     update_review(store, "E-005", auth("user-a"), ts("2026-11-02T12:00:00Z"),
                   good_payload(rating_overall=4))
     # The second PUT carries the fresh version (2) the first edit
-    # produced, so the version check passes and the edit-window rule
-    # is the one that rejects it.
+    # produced. M21: check_version (version match + edit_count = 0)
+    # runs before the edit-window check, so the edit_count rule is
+    # the one that rejects it -- 409 ACAD_REVIEW_CONFLICT, not the
+    # time window and not the retired ACAD_REVIEW_ALREADY_EDITED.
     e = err(lambda: update_review(store, "E-005", auth("user-a"),
                                   ts("2026-11-02T13:00:00Z"),
                                   good_payload(rating_overall=3, version=2)))
     assert e.status == 409
-    assert e.code == "ACAD_REVIEW_ALREADY_EDITED"
+    assert e.code == "ACAD_REVIEW_CONFLICT"
+    stored = store.reviews["E-005"]
+    assert stored["rating_overall"] == 4  # first edit's content, untouched
+    assert stored["version"] == 2
+    assert stored["edit_count"] == 1
+    assert len(store.events) == 2  # submit + the one successful edit
 
 
 def test_ac4_put_without_review_returns_404():
@@ -466,10 +473,11 @@ class FakeSession:
 
     row: the stored "database" row dict for execute(); the
     conditional UPDATE only writes when params["version"] still
-    equals the stored version, then bumps it by 1 -- the same
-    semantics as UPDATE ... WHERE id = :id AND version = :version.
-    rollback() undoes an executed-but-uncommitted UPDATE, as a real
-    transaction rollback would.
+    equals the stored version AND the stored edit_count is still 0
+    (M21) -- the same semantics as UPDATE ... WHERE id = :id AND
+    version = :version AND edit_count = 0. rollback() undoes an
+    executed-but-uncommitted UPDATE, as a real transaction rollback
+    would.
     """
 
     def __init__(self, fail_on=None, fail_error=None, row=None):
@@ -492,6 +500,11 @@ class FakeSession:
         if self.fail_on == "commit":
             raise self.fail_error
         self.committed = True
+        # A committed transaction is durable: a later rollback must
+        # not undo it, so drop the pre-transaction snapshot here
+        # (M21: the second-update test commits the first edit, then
+        # rolls back the conflicting second one).
+        self._row_before = None
 
     def rollback(self):
         self.rolled_back = True
@@ -505,6 +518,11 @@ class FakeSession:
         if self.row is None:
             raise RuntimeError("no stored row for conditional update")
         if params.get("version") != self.row.get("version"):
+            return _FakeResult(0)
+        # M21: the atomic condition also requires edit_count = 0 on
+        # the stored row; a second edit (even with the fresh version)
+        # matches zero rows.
+        if self.row.get("edit_count") != 0:
             return _FakeResult(0)
         self._row_before = dict(self.row)
         for key, value in params.items():
@@ -617,8 +635,10 @@ def test_get_review_actor_mismatch_returns_403():
 # ACAD_REVIEW_CONFLICT and the stored review is untouched. The
 # sample check (guard.check_version) mirrors the production
 # conditional UPDATE in src/production.py: UPDATE ... SET ...,
-# version = version + 1 WHERE id = :id AND version = :version,
-# rowcount 0 means conflict.
+# version = version + 1 WHERE id = :id AND version = :version
+# AND edit_count = 0 (M21: the one-edit rule is part of the same
+# atomic condition, so a re-read fresh version cannot reopen the
+# edit).
 
 def test_update_concurrent_edits_only_one_wins():
     import threading
@@ -780,3 +800,89 @@ def test_production_migration_version_column():
     assert "version INTEGER NOT NULL DEFAULT 1" in sql
     # DDL in code and migration file must not drift apart.
     assert VERSION_DDL.strip() == sql.strip()
+
+# --- M21 (rework): one edit only, enforced atomically ---------------
+# The pre-M21 version-only condition still accepted a second edit
+# once the caller re-read the fresh version. Production now adds
+# AND edit_count = 0 to the same conditional UPDATE, and the sample
+# enforces the same rule in guard.check_version (before the
+# edit-window check). Counter-examples: a second edit carrying the
+# fresh version is rejected with 409 ACAD_REVIEW_CONFLICT at both
+# layers, the stored review untouched, edit_count still 1. Positive
+# control: the first edit still succeeds (version + 1, edit_count 1).
+
+def test_m21_second_put_fresh_version_returns_409_conflict():
+    store = load_store()
+    submit_review(store, "E-005", auth("user-a"),
+                  ts("2026-11-02T10:00:00Z"), good_payload())
+    status, body = update_review(store, "E-005", auth("user-a"),
+                                 ts("2026-11-02T12:00:00Z"),
+                                 good_payload(rating_overall=4, version=1))
+    assert status == 200
+    assert body["version"] == 2
+    assert body["edit_count"] == 1
+    # Re-read the fresh version from GET, then PUT again with it.
+    _, got = get_review(store, "E-005", auth("user-a"))
+    assert got["version"] == 2
+    assert got["edit_count"] == 1
+    e = err(lambda: update_review(
+        store, "E-005", auth("user-a"), ts("2026-11-02T13:00:00Z"),
+        good_payload(rating_overall=3, version=got["version"])))
+    assert e.status == 409
+    assert e.code == "ACAD_REVIEW_CONFLICT"
+    stored = store.reviews["E-005"]
+    assert stored["rating_overall"] == 4  # first edit's content, untouched
+    assert stored["version"] == 2
+    assert stored["edit_count"] == 1
+    assert stored["edited_at"] is not None
+    assert len(store.events) == 2  # submit + the one successful edit
+
+
+def test_production_m21_first_update_succeeds():
+    from src.production import update_review_tx
+    stored = _production_update_row()
+    working = dict(stored)
+    session = FakeSession(row=stored)
+    row = update_review_tx(session, working, _mutate_to_rating_1,
+                           expected_version=1)
+    assert session.committed is True
+    assert session.rolled_back is False
+    assert row["version"] == 2
+    assert row["edit_count"] == 1
+    assert stored["version"] == 2
+    assert stored["edit_count"] == 1
+    assert stored["rating_overall"] == 1
+
+
+def test_production_m21_second_update_fresh_version_returns_409():
+    from src.production import update_review_tx
+    stored = _production_update_row()
+    working = dict(stored)
+    session = FakeSession(row=stored)
+    # First edit succeeds with the version read at submit time.
+    update_review_tx(session, working, _mutate_to_rating_1,
+                     expected_version=1)
+    assert stored["version"] == 2
+    assert stored["edit_count"] == 1
+    assert stored["rating_overall"] == 1
+    # Second edit carries the fresh version re-read after the first
+    # edit: the version matches, but stored edit_count is already 1,
+    # so the atomic condition matches zero rows.
+    working2 = dict(stored)
+
+    def _mutate_to_rating_3(row):
+        row["rating_overall"] = 3
+        row["comment"] = "第二次修改。"
+        row["edit_count"] = 1
+
+    e = err(lambda: update_review_tx(session, working2,
+                                     _mutate_to_rating_3,
+                                     expected_version=2))
+    assert e.status == 409
+    assert e.code == "ACAD_REVIEW_CONFLICT"
+    assert session.rolled_back is True
+    assert stored["rating_overall"] == 1  # first edit's content, untouched
+    assert stored["version"] == 2
+    assert stored["edit_count"] == 1
+    assert working2["rating_overall"] == 1  # in-memory row restored
+    assert working2["version"] == 2

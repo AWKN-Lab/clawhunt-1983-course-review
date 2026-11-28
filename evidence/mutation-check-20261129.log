@@ -1,4 +1,4 @@
-# Python 3.12.3 / pytest 9.2.0 / 2026-11-29 M21 rework
+Python 3.12.3 / pytest 9.2.0 / 2026-11-29 M22 rework
 M1: CAUGHT (guard disabled -> slips through; guard on -> 403 ACAD_REVIEW_NOT_ELIGIBLE)
 M2: CAUGHT (guard disabled -> slips through; guard on -> 409 ACAD_REVIEW_WINDOW_CLOSED)
 M3: CAUGHT (guard disabled -> slips through; guard on -> 409 ACAD_REVIEW_ALREADY_EXISTS)

@@ -1,11 +1,13 @@
--- S6-ACAD-030 optimistic lock for concurrent edits (M17) and the
--- one-edit rule (M21).
+-- S6-ACAD-030 optimistic lock for concurrent edits (M17), the
+-- one-edit rule (M21) and the atomic count increment (M22).
 -- PostgreSQL 16. Alembic migration file:
 -- migrations/002_reviews_version.sql
 -- Production update is one conditional UPDATE (see
 -- UPDATE_REVIEW_SQL below): the row is only written when its stored
 -- version still equals the version the caller read AND the review
--- has not been edited yet (edit_count = 0); rowcount 0 means
+-- has not been edited yet (edit_count = 0); the count is bumped by
+-- the database (edit_count = edit_count + 1), never written back
+-- from the mutate callback; rowcount 0 means
 -- another transaction already modified the row, or the review was
 -- already edited once: roll back and return 409
 -- ACAD_REVIEW_CONFLICT, the stored row untouched.

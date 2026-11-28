@@ -25,7 +25,7 @@ application check:
    stays as a fast-path pre-check only; the unique index is the
    enforcement that survives concurrent writers.
 4. Optimistic locking for concurrent edits (M17) plus the one-edit
-   rule (M21): the reviews table carries a version integer
+   rule (M21, M22): the reviews table carries a version integer
    (default 1, see VERSION_DDL / migrations/002_reviews_version.sql).
    update_review_tx below is one conditional UPDATE -- it only
    writes when the stored version still equals the version the
@@ -38,14 +38,23 @@ application check:
    concurrent transactions both succeed and lose an update; a
    version-only condition (the pre-M21 shape) still accepts a second
    edit once the caller re-reads the fresh version, so edit_count
-   must be part of the same atomic condition.
+   must be part of the same atomic condition. The count itself is
+   incremented by the database (M22: edit_count = edit_count + 1),
+   never written back from the mutate callback: a callback that
+   forgets to set edit_count must not leave the stored count at 0,
+   or a second edit with the fresh version would succeed. The
+   conditional UPDATE runs with autoflush disabled, so a dirty ORM
+   row cannot be flushed as an unconditional UPDATE before the
+   condition runs; no session.flush() may run between mutate() and
+   the conditional UPDATE.
 
 insert_review_tx / update_review_tx below are the production
 pattern, written against a SQLAlchemy Session interface. The tests
 exercise them with a fake session that raises IntegrityError on a
 duplicate insert (proving the conflict path and the rollback) and
 that simulates the conditional UPDATE's rowcount for edits
-(proving the conflict path, the version bump and the rollback).
+(proving the conflict path, the version bump, the atomic count
+increment and the rollback).
 """
 from __future__ import annotations
 
@@ -104,17 +113,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_reviews_user_course
     ON reviews (user_id, course_id);
 """
 
-# Optimistic lock for concurrent edits (M17) plus the one-edit rule
-# (M21). Keep byte-identical to migrations/002_reviews_version.sql
+# Optimistic lock for concurrent edits (M17), the one-edit rule
+# (M21) and the atomic count increment (M22). Keep byte-identical
+# to migrations/002_reviews_version.sql
 # (a test enforces this, as with REVIEWS_DDL / 001).
-VERSION_DDL = """-- S6-ACAD-030 optimistic lock for concurrent edits (M17) and the
--- one-edit rule (M21).
+VERSION_DDL = """-- S6-ACAD-030 optimistic lock for concurrent edits (M17), the
+-- one-edit rule (M21) and the atomic count increment (M22).
 -- PostgreSQL 16. Alembic migration file:
 -- migrations/002_reviews_version.sql
 -- Production update is one conditional UPDATE (see
 -- UPDATE_REVIEW_SQL below): the row is only written when its stored
 -- version still equals the version the caller read AND the review
--- has not been edited yet (edit_count = 0); rowcount 0 means
+-- has not been edited yet (edit_count = 0); the count is bumped by
+-- the database (edit_count = edit_count + 1), never written back
+-- from the mutate callback; rowcount 0 means
 -- another transaction already modified the row, or the review was
 -- already edited once: roll back and return 409
 -- ACAD_REVIEW_CONFLICT, the stored row untouched.
@@ -124,19 +136,23 @@ ALTER TABLE reviews ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1;
 # One conditional UPDATE: set the new field values and bump version
 # by 1, only when the stored version still equals the caller's AND
 # the review has not been edited yet (M21: edit_count = 0). The
-# version-only condition (pre-M21) still accepted a second edit
-# once the caller re-read the fresh version, so edit_count is part
-# of the same atomic condition; there is exactly one SQL definition
-# for this update (this constant), and update_review_tx executes
-# this constant -- no second copy of the condition exists.
+# count is bumped by the database itself (M22: edit_count =
+# edit_count + 1) -- it is never written back from the mutate
+# callback, so a callback that forgets the count cannot leave the
+# stored count at 0 and reopen the edit. The version-only condition
+# (pre-M21) still accepted a second edit once the caller re-read
+# the fresh version, so edit_count is part of the same atomic
+# condition; there is exactly one SQL definition for this update
+# (this constant), and update_review_tx executes this constant --
+# no second copy of the condition exists.
 UPDATE_REVIEW_SQL = (
     "UPDATE reviews SET rating_overall = :rating_overall, "
     "rating_content = :rating_content, "
     "rating_instructor = :rating_instructor, "
     "rating_organization = :rating_organization, "
     "comment = :comment, tags = :tags, is_anonymous = :is_anonymous, "
-    "status = :status, edited_at = :edited_at, edit_count = :edit_count, "
-    "version = version + 1 "
+    "status = :status, edited_at = :edited_at, "
+    "edit_count = edit_count + 1, version = version + 1 "
     "WHERE id = :id AND version = :version AND edit_count = 0"
 )
 
@@ -194,25 +210,47 @@ def update_review_tx(session, review_row, mutate, expected_version):
     then persists them only if the stored version still equals
     expected_version AND the stored edit_count is still 0 (M21:
     one edit only -- a re-read fresh version does not reopen the
-    edit), bumping version by 1 in the same statement. Two
-    concurrent transactions cannot both succeed: the second sees
-    rowcount 0, rolls back and gets an explicit 409
-    ACAD_REVIEW_CONFLICT, and the stored row keeps the winner's
-    values. A second edit after a successful first edit also sees
-    rowcount 0 (stored edit_count is already 1) and gets the same
-    409, the stored row untouched. On any failure the transaction
-    is rolled back, the in-memory row is restored to its previous
-    values (so a failed edit never bumps version), and the original
-    error propagates (or the explicit 409 for a conflict).
+    edit), bumping version and edit_count by 1 in the same
+    statement. The count is bumped by the database (M22:
+    edit_count = edit_count + 1); mutate() is not trusted to set
+    it -- a callback that forgets the count still leaves the stored
+    count at 1 after the first edit, so a second edit with the
+    fresh version sees rowcount 0. The UPDATE runs with autoflush
+    disabled: the mutated row is dirty, and a default
+    Session.execute() would flush it as an unconditional UPDATE
+    before the condition runs; callers must not flush the session
+    between mutate() and this call. Two concurrent transactions
+    cannot both succeed: the second sees rowcount 0, rolls back
+    and gets an explicit 409 ACAD_REVIEW_CONFLICT, and the stored
+    row keeps the winner's values. A second edit after a successful
+    first edit also sees rowcount 0 (stored edit_count is already
+    1) and gets the same 409, the stored row untouched. On any
+    failure the transaction is rolled back, the in-memory row is
+    restored to its previous values (so a failed edit never bumps
+    version), and the original error propagates (or the explicit
+    409 for a conflict).
     """
     snapshot = {f: _field(review_row, f) for f in _UPDATE_FIELDS}
     snapshot["version"] = _field(review_row, "version")
     try:
         mutate(review_row)
-        params = {f: _field(review_row, f) for f in _UPDATE_FIELDS}
+        # edit_count is NOT sent as a parameter: the database
+        # increments it (M22: edit_count = edit_count + 1), so the
+        # stored count does not depend on the callback remembering
+        # to set it. Sending :edit_count would reintroduce the
+        # callback-dependent write.
+        params = {f: _field(review_row, f) for f in _UPDATE_FIELDS
+                  if f != "edit_count"}
         params["id"] = _field(review_row, "id")
         params["version"] = expected_version
-        result = session.execute(_stmt(UPDATE_REVIEW_SQL), params)
+        # autoflush off: Session.execute() autoflushes dirty ORM
+        # objects by default, and review_row was just mutated, so
+        # without this the mutation would flush as an unconditional
+        # UPDATE before the conditional one runs -- the version /
+        # edit_count condition would never get to reject it. No
+        # session.flush() may run between mutate() and this call.
+        result = session.execute(_stmt(UPDATE_REVIEW_SQL), params,
+                                 execution_options={"autoflush": False})
         if result.rowcount == 0:
             raise _UpdateConflict()
         session.commit()
@@ -234,5 +272,10 @@ def update_review_tx(session, review_row, mutate, expected_version):
         for f, v in snapshot.items():
             _set_field(review_row, f, v)
         raise
+    # The database bumped both counters in the same statement; the
+    # in-memory row is set from the pre-mutate snapshot, not from
+    # whatever the callback wrote (M22: a callback that forgot the
+    # count still leaves edit_count at snapshot + 1).
     _set_field(review_row, "version", expected_version + 1)
+    _set_field(review_row, "edit_count", snapshot["edit_count"] + 1)
     return review_row

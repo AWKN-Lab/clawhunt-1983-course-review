@@ -1,4 +1,4 @@
-# Python 3.12.3 / pytest 9.2.0 / 2026-11-29 M21 rework
+Python 3.12.3 / pytest 9.2.0 / 2026-11-29 M22 rework
 window before course end rejected: OK (got 409 ACAD_REVIEW_WINDOW_NOT_OPEN)
 window at course end allowed: OK
 window day 14 allowed: OK

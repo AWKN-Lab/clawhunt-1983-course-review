@@ -475,9 +475,15 @@ class FakeSession:
     conditional UPDATE only writes when params["version"] still
     equals the stored version AND the stored edit_count is still 0
     (M21) -- the same semantics as UPDATE ... WHERE id = :id AND
-    version = :version AND edit_count = 0. rollback() undoes an
-    executed-but-uncommitted UPDATE, as a real transaction rollback
-    would.
+    version = :version AND edit_count = 0. On a match the count is
+    bumped by the "database" (M22: edit_count = edit_count + 1),
+    never from the callback's params. execute() records the
+    execution_options it was called with; when autoflush is not
+    explicitly disabled it models the premature-flush hazard: the
+    pending mutation lands as an unconditional write (rowcount 1)
+    before the condition is evaluated, so the condition cannot
+    reject it. rollback() undoes an executed-but-uncommitted
+    UPDATE, as a real transaction rollback would.
     """
 
     def __init__(self, fail_on=None, fail_error=None, row=None):
@@ -488,6 +494,7 @@ class FakeSession:
         self.committed = False
         self.row = row
         self._row_before = None
+        self.last_execution_options = None
 
     def add(self, row):
         self.added.append(row)
@@ -513,10 +520,23 @@ class FakeSession:
             self.row.update(self._row_before)
             self._row_before = None
 
-    def execute(self, stmt, params=None):
+    def execute(self, stmt, params=None, execution_options=None):
         params = params or {}
+        self.last_execution_options = execution_options
         if self.row is None:
             raise RuntimeError("no stored row for conditional update")
+        # M22: a premature flush writes the pending mutation without
+        # the condition. Model it: with autoflush enabled (the
+        # default), the mutation lands unconditionally and the
+        # condition never gets to reject it (rowcount 1).
+        if not (execution_options or {}).get("autoflush") is False:
+            self._row_before = dict(self.row)
+            for key, value in params.items():
+                if key in ("id", "version"):
+                    continue
+                self.row[key] = value
+            self.row["version"] = self.row["version"] + 1
+            return _FakeResult(1)
         if params.get("version") != self.row.get("version"):
             return _FakeResult(0)
         # M21: the atomic condition also requires edit_count = 0 on
@@ -529,6 +549,9 @@ class FakeSession:
             if key in ("id", "version"):
                 continue
             self.row[key] = value
+        # M22: the count is bumped by the database, never from the
+        # callback's params (:edit_count is no longer sent).
+        self.row["edit_count"] = self.row.get("edit_count", 0) + 1
         self.row["version"] = self.row["version"] + 1
         return _FakeResult(1)
 
@@ -638,7 +661,10 @@ def test_get_review_actor_mismatch_returns_403():
 # version = version + 1 WHERE id = :id AND version = :version
 # AND edit_count = 0 (M21: the one-edit rule is part of the same
 # atomic condition, so a re-read fresh version cannot reopen the
-# edit).
+# edit). M22: edit_count itself is bumped by the database
+# (edit_count = edit_count + 1), never written back from the
+# mutate callback, and the UPDATE runs with autoflush disabled so
+# a dirty ORM row cannot flush past the condition.
 
 def test_update_concurrent_edits_only_one_wins():
     import threading
@@ -886,3 +912,120 @@ def test_m21_prod_second_update_409():
     assert stored["edit_count"] == 1
     assert working2["rating_overall"] == 1  # in-memory row restored
     assert working2["version"] == 2
+
+
+# --- M22 (rework): count bumped by the database, callback not trusted --
+# The pre-M22 SET wrote edit_count = :edit_count from the mutate
+# callback. A callback that forgets the count leaves the stored count
+# at 0 after a successful first edit, so a second edit carrying the
+# fresh version still matches the WHERE condition. Production now
+# increments the count in the database (edit_count = edit_count + 1)
+# and never sends :edit_count; the in-memory row is refreshed from
+# the pre-mutate snapshot + 1. The conditional UPDATE also runs with
+# autoflush disabled: the mutated ORM row is dirty, and a default
+# Session.execute() would flush it as an unconditional UPDATE before
+# the condition runs. Counter-examples: both edits use a callback
+# that never touches edit_count -- the first still lands with
+# edit_count 1, the second is rejected with 409.
+
+def _mutate_omit_count(row):
+    # Deliberately does NOT touch edit_count (M22 counter-example).
+    row["rating_overall"] = 1
+    row["comment"] = "改后评价。"
+
+
+def test_m22_omit_count_first_update_increments():
+    from src.production import update_review_tx
+    stored = _production_update_row()
+    working = dict(stored)
+    session = FakeSession(row=stored)
+    row = update_review_tx(session, working, _mutate_omit_count,
+                           expected_version=1)
+    assert session.committed is True
+    assert session.rolled_back is False
+    # The database bumped the count even though the callback never
+    # set it; the in-memory row is refreshed from snapshot + 1.
+    assert row["version"] == 2
+    assert row["edit_count"] == 1
+    assert working["edit_count"] == 1
+    assert stored["version"] == 2
+    assert stored["edit_count"] == 1
+    assert stored["rating_overall"] == 1
+
+
+def test_m22_omit_count_second_update_409():
+    from src.production import update_review_tx
+    stored = _production_update_row()
+    working = dict(stored)
+    session = FakeSession(row=stored)
+    # First edit succeeds with a callback that never sets the count.
+    update_review_tx(session, working, _mutate_omit_count,
+                     expected_version=1)
+    assert stored["version"] == 2
+    assert stored["edit_count"] == 1
+    assert stored["rating_overall"] == 1
+    # Second edit carries the fresh version re-read after the first
+    # edit, again with a callback that never sets the count: the
+    # stored count is already 1, so the atomic condition matches
+    # zero rows. (Pre-M22 the stored count would still be 0 here
+    # and this edit would have succeeded.)
+    working2 = dict(stored)
+    e = err(lambda: update_review_tx(session, working2,
+                                     _mutate_omit_count,
+                                     expected_version=2))
+    assert e.status == 409
+    assert e.code == "ACAD_REVIEW_CONFLICT"
+    assert session.rolled_back is True
+    assert stored["rating_overall"] == 1  # first edit's content, untouched
+    assert stored["version"] == 2
+    assert stored["edit_count"] == 1
+    assert working2["rating_overall"] == 1  # in-memory row restored
+    assert working2["version"] == 2
+    assert working2["edit_count"] == 1
+
+
+def test_m22_no_autoflush_blocks_flush():
+    from src.production import _stmt, update_review_tx, UPDATE_REVIEW_SQL
+    # A row already edited once (edit_count 1, version 2).
+    stored = _production_update_row()
+    stored["rating_overall"] = 1
+    stored["comment"] = "改后评价。"
+    stored["edit_count"] = 1
+    stored["version"] = 2
+
+    def _mutate_to_rating_3(row):
+        row["rating_overall"] = 3
+        row["comment"] = "第二次修改。"
+        row["edit_count"] = 1
+
+    params = {"rating_overall": 3, "rating_content": 4,
+              "rating_instructor": 5, "rating_organization": 4,
+              "comment": "第二次修改。", "tags": ["内容充实"],
+              "is_anonymous": False, "status": "visible",
+              "edited_at": None, "id": "review-0001", "version": 2}
+    # (a) Hazard: execute() with autoflush left enabled flushes the
+    # pending mutation as an unconditional write -- the second edit
+    # lands even though the stored count is already 1.
+    session = FakeSession(row=stored)
+    result = session.execute(_stmt(UPDATE_REVIEW_SQL), params)
+    assert result.rowcount == 1
+    assert stored["rating_overall"] == 3  # bypass: condition never ran
+    assert stored["version"] == 3
+    # (b) Wiring: update_review_tx disables autoflush, so the same
+    # second edit is rejected and the stored row is untouched.
+    stored2 = _production_update_row()
+    stored2["rating_overall"] = 1
+    stored2["comment"] = "改后评价。"
+    stored2["edit_count"] = 1
+    stored2["version"] = 2
+    working2 = dict(stored2)
+    session2 = FakeSession(row=stored2)
+    e = err(lambda: update_review_tx(session2, working2,
+                                     _mutate_to_rating_3,
+                                     expected_version=2))
+    assert e.status == 409
+    assert e.code == "ACAD_REVIEW_CONFLICT"
+    assert session2.last_execution_options == {"autoflush": False}
+    assert stored2["rating_overall"] == 1  # untouched
+    assert stored2["version"] == 2
+    assert stored2["edit_count"] == 1

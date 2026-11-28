@@ -7,7 +7,11 @@
 -- version still equals the version the caller read AND the review
 -- has not been edited yet (edit_count = 0); the count is bumped by
 -- the database (edit_count = edit_count + 1), never written back
--- from the mutate callback; rowcount 0 means
+-- from the mutate callback. The callback only sees an independent
+-- dict copy of the row (M23), never the managed ORM object; the
+-- UPDATE runs inside a no_autoflush context, the object is expired
+-- before commit() and refreshed from the database after it, so no
+-- ORM flush can write past the condition; rowcount 0 means
 -- another transaction already modified the row, or the review was
 -- already edited once: roll back and return 409
 -- ACAD_REVIEW_CONFLICT, the stored row untouched.

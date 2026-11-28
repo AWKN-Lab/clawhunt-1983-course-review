@@ -16,7 +16,7 @@ ClawHunt #1983（S6-ACAD-030）样品仓库：会员空间平台课程评价提�
 - `scripts/generate_samples.py` — 重新生成 5 个场景输出。
 - `scripts/mutation_check.py` — 变异自证（8 个变异）。
 - `scripts/check_window.py` — 时间窗守卫检查（课期结束前拒绝、整点允许、14 天与 24 小时边界，共 6 个场景）。
-- `tests/` — pytest 测试（60 个：每条验收标准至少 1 个测试，另有边界、字段校验、并发与回滚、生产事务、认证上下文、乐观锁冲突测试，以及 M21 一次修改限制的正反例测试）。
+- `tests/` — pytest 测试（67 个：每条验收标准至少 1 个测试，另有边界、字段校验、并发与回滚、生产事务、认证上下文、乐观锁冲突测试，以及 M21 一次修改限制的正反例测试、M22 数据库自增测试、M23 真实 SQLAlchemy Session 测试）。
 
 ## 运行
 
@@ -33,13 +33,13 @@ SELFTEST: PASS
 单项：
 
 ```bash
-python3 -m pytest -q tests/            # 60 passed
+python3 -m pytest -q tests/            # 67 passed
 python3 scripts/mutation_check.py      # MUTATION CHECK: PASS (8/8 caught)
 python3 scripts/check_window.py        # WINDOW CHECK: PASS (6/6 cases)
 python3 scripts/generate_samples.py    # 重新生成 5 个场景输出
 ```
 
-Python 3.11+。若本机没有带 pytest 的解释器，`setup.sh` 会建 `.venv` 并安装 `requirements.txt`（只有 pytest）。
+Python 3.11+。若本机没有带 pytest 的解释器，`setup.sh` 会建 `.venv` 并安装 `requirements.txt`（pytest 与 SQLAlchemy）。
 
 ## 规则（与任务原文一致）
 

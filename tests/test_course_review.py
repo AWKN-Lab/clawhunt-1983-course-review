@@ -16,6 +16,7 @@ transaction conflict handling, and the trusted auth context.
 from __future__ import annotations
 
 import pytest
+from contextlib import contextmanager
 
 from conftest import auth, good_payload, load_store, ts
 from src.guard import ReviewError
@@ -478,12 +479,19 @@ class FakeSession:
     version = :version AND edit_count = 0. On a match the count is
     bumped by the "database" (M22: edit_count = edit_count + 1),
     never from the callback's params. execute() records the
-    execution_options it was called with; when autoflush is not
-    explicitly disabled it models the premature-flush hazard: the
-    pending mutation lands as an unconditional write (rowcount 1)
-    before the condition is evaluated, so the condition cannot
-    reject it. rollback() undoes an executed-but-uncommitted
-    UPDATE, as a real transaction rollback would.
+    execution_options it was called with. no_autoflush() models the
+    real Session's context manager (M23): only inside it is the
+    premature-flush hazard suppressed -- without it, the pending
+    mutation lands as an unconditional write (rowcount 1) before
+    the condition is evaluated, so the condition cannot reject it.
+    (Real SQLAlchemy 2.1.9 does NOT suppress that flush when only
+    execution_options={"autoflush": False} is passed to execute()
+    on a Core text() statement, so this double does not model
+    that option as suppressing anything.) expire() records the
+    call; refresh() reloads a dict row from the stored row, as a
+    real refresh() reloads the ORM object from the database.
+    rollback() undoes an executed-but-uncommitted UPDATE, as a
+    real transaction rollback would.
     """
 
     def __init__(self, fail_on=None, fail_error=None, row=None):
@@ -495,6 +503,10 @@ class FakeSession:
         self.row = row
         self._row_before = None
         self.last_execution_options = None
+        self._no_autoflush = False
+        self.used_no_autoflush = False
+        self.expired = []
+        self.refreshed = []
 
     def add(self, row):
         self.added.append(row)
@@ -502,6 +514,29 @@ class FakeSession:
     def flush(self):
         if self.fail_on == "flush":
             raise self.fail_error
+
+    @property
+    def no_autoflush(self):
+        # Real Session exposes no_autoflush as a context manager
+        # used without parentheses: `with session.no_autoflush:`.
+        @contextmanager
+        def _ctx():
+            self._no_autoflush = True
+            self.used_no_autoflush = True
+            try:
+                yield
+            finally:
+                self._no_autoflush = False
+        return _ctx()
+
+    def expire(self, row, attribute_names=None):
+        self.expired.append(row)
+
+    def refresh(self, row, attribute_names=None):
+        self.refreshed.append(row)
+        if self.row is not None and isinstance(row, dict):
+            row.clear()
+            row.update(self.row)
 
     def commit(self):
         if self.fail_on == "commit":
@@ -525,11 +560,12 @@ class FakeSession:
         self.last_execution_options = execution_options
         if self.row is None:
             raise RuntimeError("no stored row for conditional update")
-        # M22: a premature flush writes the pending mutation without
-        # the condition. Model it: with autoflush enabled (the
-        # default), the mutation lands unconditionally and the
-        # condition never gets to reject it (rowcount 1).
-        if not (execution_options or {}).get("autoflush") is False:
+        # M22/M23: a premature flush writes the pending mutation
+        # without the condition. Model it: unless the call runs
+        # inside the no_autoflush context, the mutation lands
+        # unconditionally and the condition never gets to reject
+        # it (rowcount 1).
+        if not self._no_autoflush:
             self._row_before = dict(self.row)
             for key, value in params.items():
                 if key in ("id", "version"):
@@ -559,8 +595,13 @@ class FakeSession:
 def test_production_insert_conflict_returns_409_not_silent_overwrite():
     from src.production import IntegrityError, insert_review_tx
     existing = {"enrollment_id": "E-001", "rating_overall": 5}
+    # Real sqlalchemy.exc.IntegrityError takes (statement, params,
+    # orig); the sample-only fallback accepts the same three args.
     session = FakeSession(fail_on="flush",
-                          fail_error=IntegrityError("duplicate key"))
+                          fail_error=IntegrityError(
+                              "INSERT INTO reviews ...",
+                              {"enrollment_id": "E-001"},
+                              Exception("duplicate key")))
     e = err(lambda: insert_review_tx(
         session, {"enrollment_id": "E-001", "rating_overall": 1}))
     assert e.status == 409
@@ -1003,16 +1044,17 @@ def test_m22_no_autoflush_blocks_flush():
               "comment": "第二次修改。", "tags": ["内容充实"],
               "is_anonymous": False, "status": "visible",
               "edited_at": None, "id": "review-0001", "version": 2}
-    # (a) Hazard: execute() with autoflush left enabled flushes the
-    # pending mutation as an unconditional write -- the second edit
-    # lands even though the stored count is already 1.
+    # (a) Hazard: execute() outside the no_autoflush context flushes
+    # the pending mutation as an unconditional write -- the second
+    # edit lands even though the stored count is already 1.
     session = FakeSession(row=stored)
     result = session.execute(_stmt(UPDATE_REVIEW_SQL), params)
     assert result.rowcount == 1
     assert stored["rating_overall"] == 3  # bypass: condition never ran
     assert stored["version"] == 3
-    # (b) Wiring: update_review_tx disables autoflush, so the same
-    # second edit is rejected and the stored row is untouched.
+    # (b) Wiring: update_review_tx runs the UPDATE inside the
+    # no_autoflush context (M23), so the same second edit is
+    # rejected and the stored row is untouched.
     stored2 = _production_update_row()
     stored2["rating_overall"] = 1
     stored2["comment"] = "改后评价。"
@@ -1025,7 +1067,172 @@ def test_m22_no_autoflush_blocks_flush():
                                      expected_version=2))
     assert e.status == 409
     assert e.code == "ACAD_REVIEW_CONFLICT"
-    assert session2.last_execution_options == {"autoflush": False}
+    assert session2.used_no_autoflush is True
     assert stored2["rating_overall"] == 1  # untouched
     assert stored2["version"] == 2
     assert stored2["edit_count"] == 1
+
+
+# --- M23 (rework): callback only sees a dict copy; no ORM flush past the condition ---
+# The pre-M23 update_review_tx() passed the Session-managed ORM object
+# straight to mutate(), then ran the conditional UPDATE and
+# session.commit(). Two gaps, both proven against real SQLAlchemy
+# 2.1.9 over an independent in-memory SQLite database (no customer
+# production database is involved):
+# (a) execution_options={"autoflush": False} does NOT suppress the
+# pre-execute flush for Core text() statements -- the dirty row
+# flushed first, so with the sample's own callback (which sets
+# edit_count=1) the conditional UPDATE then matched zero rows and
+# every edit failed with a false 409. Only the no_autoflush
+# context holds the flush back for text().
+# (b) commit() force-flushes dirty ORM objects, so anything the
+# callback changed on the row would land after the conditional
+# UPDATE, past the version / edit_count condition.
+# The fix: mutate() receives only an independent dict copy of the
+# row; the UPDATE runs inside no_autoflush; the ORM object is
+# expired before commit() and refreshed from the database after
+# it. Counter-examples: a hostile closure that reaches the managed
+# object and even flushes it still cannot write through -- the
+# stored row keeps the draft values and the object comes back
+# clean. The real-session tests skip when SQLAlchemy is absent.
+
+def _m23_real_session():
+    """Real SQLAlchemy Session over an independent in-memory SQLite
+    database, with a Review model carrying every column the
+    conditional UPDATE binds. Skipped when SQLAlchemy is absent."""
+    pytest.importorskip("sqlalchemy")
+    from sqlalchemy import (Boolean, Column, DateTime, Integer, String,
+                            Text, create_engine)
+    from sqlalchemy.orm import Session, declarative_base
+    Base = declarative_base()
+
+    class Review(Base):
+        __tablename__ = "reviews"
+        id = Column(String, primary_key=True)
+        rating_overall = Column(Integer, nullable=False)
+        rating_content = Column(Integer)
+        rating_instructor = Column(Integer)
+        rating_organization = Column(Integer)
+        comment = Column(Text, default="")
+        tags = Column(Text, default="")
+        is_anonymous = Column(Boolean, default=False)
+        status = Column(String, default="visible")
+        edited_at = Column(DateTime)
+        edit_count = Column(Integer, default=0)
+        version = Column(Integer, default=1)
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    session = Session(engine)
+    session.add(Review(id="review-0001", rating_overall=5,
+                       rating_content=4, rating_instructor=5,
+                       rating_organization=4, comment="内容充实。",
+                       tags="内容充实", is_anonymous=False,
+                       status="visible", edited_at=None,
+                       edit_count=0, version=1))
+    session.commit()
+    return session, Review
+
+
+def _m23_db_row(session):
+    from sqlalchemy import text as sa_text
+    return tuple(session.execute(
+        sa_text("SELECT rating_overall, version, edit_count "
+                "FROM reviews WHERE id='review-0001'")).one())
+
+
+def test_m23_real_session_success():
+    from src.production import update_review_tx
+    session, Review = _m23_real_session()
+    row = session.get(Review, "review-0001")
+
+    def _mutate(draft):
+        # The callback only ever sees the dict copy, never the ORM
+        # object (M23).
+        assert isinstance(draft, dict)
+        assert draft is not row
+        draft["rating_overall"] = 1
+        draft["comment"] = "改后评价。"
+
+    out = update_review_tx(session, row, _mutate, expected_version=1)
+    assert out is row
+    assert (out.rating_overall, out.version, out.edit_count) == (1, 2, 1)
+    # The stored row matches, and the object comes back clean: no
+    # pending write is left for a later commit() to flush.
+    assert _m23_db_row(session) == (1, 2, 1)
+    assert row not in session.dirty
+    assert not session.new
+
+
+def test_m23_real_session_hostile_closure():
+    from src.production import update_review_tx
+    session, Review = _m23_real_session()
+    row = session.get(Review, "review-0001")
+
+    def _mutate_hostile(draft):
+        # Hostile closure: reaches the managed ORM object and the
+        # session directly, mutates the object and even flushes it.
+        # The function must still land the draft values, not these.
+        row.rating_overall = 99
+        row.comment = "闭包改写。"
+        session.flush()
+        draft["rating_overall"] = 1
+        draft["comment"] = "改后评价。"
+
+    out = update_review_tx(session, row, _mutate_hostile,
+                           expected_version=1)
+    assert (out.rating_overall, out.version, out.edit_count) == (1, 2, 1)
+    assert _m23_db_row(session) == (1, 2, 1)
+    assert row not in session.dirty
+
+
+def test_m23_real_session_conflict_keeps_stored():
+    from src.production import update_review_tx
+    session, Review = _m23_real_session()
+    row = session.get(Review, "review-0001")
+    # First edit succeeds with a callback that never sets the count.
+    update_review_tx(session, row, _mutate_omit_count,
+                     expected_version=1)
+    assert _m23_db_row(session) == (1, 2, 1)
+    # Second edit carries the fresh version, and a hostile closure
+    # dirties the object: the condition matches zero rows, so
+    # commit() must never get the hostile values -- the stored row
+    # stays untouched and the object re-reads the stored values.
+    def _mutate_hostile(draft):
+        draft["rating_overall"] = 3
+        draft["comment"] = "第二次修改。"
+        row.rating_overall = 99
+
+    e = err(lambda: update_review_tx(session, row, _mutate_hostile,
+                                     expected_version=2))
+    assert e.status == 409
+    assert e.code == "ACAD_REVIEW_CONFLICT"
+    assert _m23_db_row(session) == (1, 2, 1)
+    assert row.rating_overall == 1
+
+
+def test_m23_callback_gets_dict_copy():
+    from src.production import update_review_tx
+    stored = _production_update_row()
+    working = dict(stored)
+    session = FakeSession(row=stored)
+    seen = {}
+
+    def _mutate(draft):
+        seen["is_dict"] = isinstance(draft, dict)
+        seen["is_working"] = draft is working
+        seen["before"] = draft["rating_overall"]
+        draft["rating_overall"] = 1
+        draft["comment"] = "改后评价。"
+
+    row = update_review_tx(session, working, _mutate,
+                           expected_version=1)
+    assert seen == {"is_dict": True, "is_working": False, "before": 5}
+    assert session.used_no_autoflush is True
+    assert session.expired == [working]
+    assert session.refreshed == [working]
+    assert session.committed is True
+    assert (row["rating_overall"], row["version"],
+            row["edit_count"]) == (1, 2, 1)
+    assert (stored["rating_overall"], stored["version"],
+            stored["edit_count"]) == (1, 2, 1)

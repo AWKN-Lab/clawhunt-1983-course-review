@@ -1,6 +1,6 @@
 == 1/4 pytest ==
-...............................................................          [100%]
-63 passed in 1.41s
+...................................................................      [100%]
+67 passed in 0.82s
 == 2/4 mutation check ==
 M1: CAUGHT (guard disabled -> slips through; guard on -> 403 ACAD_REVIEW_NOT_ELIGIBLE)
 M2: CAUGHT (guard disabled -> slips through; guard on -> 409 ACAD_REVIEW_WINDOW_CLOSED)

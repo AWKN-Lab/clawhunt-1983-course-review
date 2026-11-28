@@ -42,11 +42,22 @@ application check:
    incremented by the database (M22: edit_count = edit_count + 1),
    never written back from the mutate callback: a callback that
    forgets to set edit_count must not leave the stored count at 0,
-   or a second edit with the fresh version would succeed. The
-   conditional UPDATE runs with autoflush disabled, so a dirty ORM
-   row cannot be flushed as an unconditional UPDATE before the
-   condition runs; no session.flush() may run between mutate() and
-   the conditional UPDATE.
+   or a second edit with the fresh version would succeed.
+   (M23) The mutate callback only ever sees an independent dict copy
+   of the row, never the Session-managed ORM object, so it cannot
+   dirty the object and is never handed the session, so it cannot
+   flush it either. The conditional UPDATE runs inside a
+   no_autoflush context -- execution_options={"autoflush": False}
+   does NOT suppress the pre-execute flush for Core text()
+   statements (verified against SQLAlchemy 2.1.9: the dirty row
+   still flushed first, which made the sample's own callback fail
+   with a false 409); only the no_autoflush context holds the
+   flush back for text(). Before commit() the ORM object is
+   expired, discarding any unflushed change a callback reached
+   through a closure, so commit() has nothing to flush past the
+   condition; after commit() the object is refreshed from the
+   database, so the in-memory row matches the stored row and is
+   clean.
 
 insert_review_tx / update_review_tx below are the production
 pattern, written against a SQLAlchemy Session interface. The tests
@@ -54,7 +65,11 @@ exercise them with a fake session that raises IntegrityError on a
 duplicate insert (proving the conflict path and the rollback) and
 that simulates the conditional UPDATE's rowcount for edits
 (proving the conflict path, the version bump, the atomic count
-increment and the rollback).
+increment and the rollback), and with a real SQLAlchemy Session
+over an independent in-memory SQLite database (proving the M23
+ORM behaviour: the callback only sees a dict copy, a hostile
+closure cannot write through, and the object comes back clean
+with the stored values).
 """
 from __future__ import annotations
 
@@ -126,7 +141,11 @@ VERSION_DDL = """-- S6-ACAD-030 optimistic lock for concurrent edits (M17), the
 -- version still equals the version the caller read AND the review
 -- has not been edited yet (edit_count = 0); the count is bumped by
 -- the database (edit_count = edit_count + 1), never written back
--- from the mutate callback; rowcount 0 means
+-- from the mutate callback. The callback only sees an independent
+-- dict copy of the row (M23), never the managed ORM object; the
+-- UPDATE runs inside a no_autoflush context, the object is expired
+-- before commit() and refreshed from the database after it, so no
+-- ORM flush can write past the condition; rowcount 0 means
 -- another transaction already modified the row, or the review was
 -- already edited once: roll back and return 409
 -- ACAD_REVIEW_CONFLICT, the stored row untouched.
@@ -144,7 +163,9 @@ ALTER TABLE reviews ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1;
 # the fresh version, so edit_count is part of the same atomic
 # condition; there is exactly one SQL definition for this update
 # (this constant), and update_review_tx executes this constant --
-# no second copy of the condition exists.
+# no second copy of the condition exists. (M23) The callback only
+# sees a dict copy of the row; field values for this UPDATE are
+# read from that copy, never from the managed ORM object.
 UPDATE_REVIEW_SQL = (
     "UPDATE reviews SET rating_overall = :rating_overall, "
     "rating_content = :rating_content, "
@@ -166,14 +187,6 @@ def _field(row, name):
     if isinstance(row, dict):
         return row.get(name)
     return getattr(row, name, None)
-
-
-def _set_field(row, name, value):
-    """Write a field to a dict row or an ORM object alike."""
-    if isinstance(row, dict):
-        row[name] = value
-    else:
-        setattr(row, name, value)
 
 
 def insert_review_tx(session, review_row):
@@ -203,79 +216,90 @@ def insert_review_tx(session, review_row):
 def update_review_tx(session, review_row, mutate, expected_version):
     """Apply one modification as a single conditional UPDATE.
 
-    session: a SQLAlchemy Session (execute / commit / rollback).
-    expected_version: the version the caller read (GET returns the
-    current version; the PUT body carries it). mutate(review_row)
-    performs the field changes in memory; the conditional UPDATE
-    then persists them only if the stored version still equals
-    expected_version AND the stored edit_count is still 0 (M21:
-    one edit only -- a re-read fresh version does not reopen the
-    edit), bumping version and edit_count by 1 in the same
-    statement. The count is bumped by the database (M22:
-    edit_count = edit_count + 1); mutate() is not trusted to set
-    it -- a callback that forgets the count still leaves the stored
-    count at 1 after the first edit, so a second edit with the
-    fresh version sees rowcount 0. The UPDATE runs with autoflush
-    disabled: the mutated row is dirty, and a default
-    Session.execute() would flush it as an unconditional UPDATE
-    before the condition runs; callers must not flush the session
-    between mutate() and this call. Two concurrent transactions
-    cannot both succeed: the second sees rowcount 0, rolls back
-    and gets an explicit 409 ACAD_REVIEW_CONFLICT, and the stored
-    row keeps the winner's values. A second edit after a successful
-    first edit also sees rowcount 0 (stored edit_count is already
-    1) and gets the same 409, the stored row untouched. On any
-    failure the transaction is rolled back, the in-memory row is
-    restored to its previous values (so a failed edit never bumps
-    version), and the original error propagates (or the explicit
-    409 for a conflict).
+    session: a SQLAlchemy Session (execute / commit / rollback /
+    expire / refresh). expected_version: the version the caller
+    read (GET returns the current version; the PUT body carries
+    it). mutate() receives ONLY an independent dict copy of the
+    row (M23) -- never the Session-managed ORM object and never
+    the session -- and performs the field changes on that copy;
+    the conditional UPDATE then persists them only if the stored
+    version still equals expected_version AND the stored
+    edit_count is still 0 (M21: one edit only -- a re-read fresh
+    version does not reopen the edit), bumping version and
+    edit_count by 1 in the same statement. The count is bumped by
+    the database (M22: edit_count = edit_count + 1); mutate() is
+    not trusted to set it -- a callback that forgets the count
+    still leaves the stored count at 1 after the first edit, so
+    a second edit with the fresh version sees rowcount 0. The
+    UPDATE runs inside a no_autoflush context: a default
+    Session.execute() would flush a dirty ORM row as an
+    unconditional UPDATE before the condition runs, and
+    execution_options={"autoflush": False} does NOT stop that
+    flush for Core text() statements (verified against
+    SQLAlchemy 2.1.9). Before commit() the ORM object is expired,
+    discarding any unflushed change a callback reached through a
+    closure, so commit() cannot flush anything past the
+    condition; after commit() the object is refreshed from the
+    database, so the returned row carries the stored values and
+    is clean. Two concurrent transactions cannot both succeed:
+    the second sees rowcount 0, rolls back and gets an explicit
+    409 ACAD_REVIEW_CONFLICT, and the stored row keeps the
+    winner's values. A second edit after a successful first edit
+    also sees rowcount 0 (stored edit_count is already 1) and
+    gets the same 409, the stored row untouched. On any failure
+    the transaction is rolled back and the original error
+    propagates (or the explicit 409 for a conflict); the
+    in-memory row was never mutated by this function, so a
+    failed edit leaves it as it was.
     """
     snapshot = {f: _field(review_row, f) for f in _UPDATE_FIELDS}
     snapshot["version"] = _field(review_row, "version")
+    # M23: the callback only ever sees this independent dict copy.
+    # The managed ORM object is never passed to mutate(), so the
+    # callback cannot dirty it and cannot be handed the session.
+    draft = dict(snapshot)
     try:
-        mutate(review_row)
+        mutate(draft)
         # edit_count is NOT sent as a parameter: the database
         # increments it (M22: edit_count = edit_count + 1), so the
         # stored count does not depend on the callback remembering
         # to set it. Sending :edit_count would reintroduce the
-        # callback-dependent write.
-        params = {f: _field(review_row, f) for f in _UPDATE_FIELDS
+        # callback-dependent write. Field values come from the
+        # draft copy (M23), never from the managed ORM object.
+        params = {f: draft.get(f) for f in _UPDATE_FIELDS
                   if f != "edit_count"}
         params["id"] = _field(review_row, "id")
         params["version"] = expected_version
-        # autoflush off: Session.execute() autoflushes dirty ORM
-        # objects by default, and review_row was just mutated, so
-        # without this the mutation would flush as an unconditional
-        # UPDATE before the conditional one runs -- the version /
-        # edit_count condition would never get to reject it. No
-        # session.flush() may run between mutate() and this call.
-        result = session.execute(_stmt(UPDATE_REVIEW_SQL), params,
-                                 execution_options={"autoflush": False})
+        # M23: no_autoflush is the mechanism that holds the
+        # pre-execute flush back for text() statements (see the
+        # module docstring); execution_options autoflush=False
+        # alone does not.
+        with session.no_autoflush:
+            result = session.execute(_stmt(UPDATE_REVIEW_SQL), params)
         if result.rowcount == 0:
             raise _UpdateConflict()
+        # M23: expire before commit -- a callback that reached the
+        # managed object through a closure may still have dirtied
+        # it, and commit() force-flushes dirty objects. Expiring
+        # discards those unflushed changes, so commit() has
+        # nothing to flush past the condition.
+        session.expire(review_row)
         session.commit()
     except _UpdateConflict:
         session.rollback()
-        for f, v in snapshot.items():
-            _set_field(review_row, f, v)
         raise ReviewError(409, "ACAD_REVIEW_CONFLICT",
                           "review was modified by another transaction; "
                           "re-read the review and retry with the new version")
     except IntegrityError:
         session.rollback()
-        for f, v in snapshot.items():
-            _set_field(review_row, f, v)
         raise ReviewError(409, "ACAD_REVIEW_ALREADY_EXISTS",
                           "one enrollment can only be reviewed once")
     except Exception:
         session.rollback()
-        for f, v in snapshot.items():
-            _set_field(review_row, f, v)
         raise
-    # The database bumped both counters in the same statement; the
-    # in-memory row is set from the pre-mutate snapshot, not from
-    # whatever the callback wrote (M22: a callback that forgot the
-    # count still leaves edit_count at snapshot + 1).
-    _set_field(review_row, "version", expected_version + 1)
-    _set_field(review_row, "edit_count", snapshot["edit_count"] + 1)
+    # M23: refresh from the database after commit -- the conditional
+    # UPDATE already wrote the new values and bumped both counters,
+    # so the in-memory row is reloaded from the stored row instead
+    # of being set from the callback, and it comes back clean.
+    session.refresh(review_row)
     return review_row

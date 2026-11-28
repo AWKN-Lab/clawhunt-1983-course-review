@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
-from conftest import good_payload, load_store, ts  # noqa: E402
+from conftest import auth, good_payload, load_store, ts  # noqa: E402
 from src.guard import ReviewError  # noqa: E402
 from src.review import submit_review, update_review  # noqa: E402
 
@@ -36,7 +36,7 @@ def main() -> int:
 
     # 1. Happy path: completed owner submits inside the window.
     store = load_store()
-    status, body = submit_review(store, "E-001", "user-a",
+    status, body = submit_review(store, "E-001", auth("user-a"),
                                  ts("2026-11-05T10:00:00Z"), good_payload())
     (out_dir / "01-happy-path.json").write_text(
         json.dumps(record("happy-path submit", status, body)
@@ -47,7 +47,7 @@ def main() -> int:
     # 2. Sensitive word: status pending, excluded from summary.
     store = load_store()
     status, body = submit_review(
-        store, "E-001", "user-a", ts("2026-11-05T10:00:00Z"),
+        store, "E-001", auth("user-a"), ts("2026-11-05T10:00:00Z"),
         good_payload(comment="这课是诈骗，千万别来。"))
     (out_dir / "02-sensitive-pending.json").write_text(
         json.dumps(record("sensitive-word submit", status, body)
@@ -58,7 +58,7 @@ def main() -> int:
     # 3. Day 15 after course end: 409 ACAD_REVIEW_WINDOW_CLOSED.
     store = load_store()
     try:
-        submit_review(store, "E-004", "user-a",
+        submit_review(store, "E-004", auth("user-a"),
                       ts("2026-10-30T10:00:00Z"), good_payload())
         result = record("day-15 submit", 201)
     except ReviewError as exc:
@@ -68,10 +68,10 @@ def main() -> int:
 
     # 4. PUT 25h after submission: 409.
     store = load_store()
-    submit_review(store, "E-005", "user-a", ts("2026-11-02T10:00:00Z"),
+    submit_review(store, "E-005", auth("user-a"), ts("2026-11-02T10:00:00Z"),
                   good_payload())
     try:
-        status, body = update_review(store, "E-005", "user-a",
+        status, body = update_review(store, "E-005", auth("user-a"),
                                      ts("2026-11-03T11:00:00Z"),
                                      good_payload())
         result = record("put-25h", status, body)
@@ -82,10 +82,10 @@ def main() -> int:
 
     # 5. Duplicate POST: 409 ACAD_REVIEW_ALREADY_EXISTS.
     store = load_store()
-    submit_review(store, "E-001", "user-a", ts("2026-11-05T10:00:00Z"),
+    submit_review(store, "E-001", auth("user-a"), ts("2026-11-05T10:00:00Z"),
                   good_payload())
     try:
-        status, body = submit_review(store, "E-001", "user-a",
+        status, body = submit_review(store, "E-001", auth("user-a"),
                                      ts("2026-11-05T11:00:00Z"),
                                      good_payload())
         result = record("duplicate post", status, body)

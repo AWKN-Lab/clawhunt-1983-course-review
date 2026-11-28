@@ -1,10 +1,22 @@
 """In-memory store for the S6-ACAD-030 sample.
 
 Fictional data only. Production wiring (PostgreSQL via SQLAlchemy,
-enrollments table, reviews table, event bus) is described in README.
+enrollments table, reviews table, event bus) is described in README
+and src/production.py.
+
+Concurrency limit of this sample, stated plainly: the dict below
+cannot prove a concurrency-safe unique constraint. The write lock
+only serialises this sample's own check-then-insert so two threads
+in one process cannot both slip past the duplicate check; it proves
+nothing about two processes or two hosts. Production uniqueness
+rests on the database unique indexes (see
+migrations/001_reviews_unique.sql) plus a transaction that wraps
+the write, with a unique-violation conflict returning an explicit
+409 instead of silently overwriting.
 """
 from __future__ import annotations
 
+import threading
 from datetime import datetime, timezone
 
 
@@ -21,6 +33,10 @@ class Store:
         self.events = []           # academy.review.changed events
         self.summary = {}          # course_id -> {visible_count, avg_overall}
         self._seq = 0
+        # Serialises this sample's check-then-insert / check-then-edit
+        # so one process cannot race past the duplicate or edit checks.
+        # It is not a substitute for the production DB unique index.
+        self.write_lock = threading.Lock()
 
     def next_review_id(self) -> str:
         self._seq += 1

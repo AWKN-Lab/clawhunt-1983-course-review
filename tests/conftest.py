@@ -9,7 +9,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from src.auth import AuthContext  # noqa: E402
 from src.store import Store, parse_ts  # noqa: E402
+
+
+def auth(user_id: str = "user-a", **kwargs) -> AuthContext:
+    """Trusted auth context for the sample: stands in for the session /
+    JWT the production FastAPI dependency would build."""
+    return AuthContext(actor_id=user_id, **kwargs)
 
 
 def load_store() -> Store:

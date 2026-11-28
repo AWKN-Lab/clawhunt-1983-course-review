@@ -10,6 +10,9 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 REVIEW_WINDOW_DAYS = 14
+# 14 days = 336 hours. The window is an exact hour count, not a calendar
+# count: end_at + 336h inclusive is the last submittable instant.
+REVIEW_WINDOW_HOURS = 336
 EDIT_WINDOW_HOURS = 24
 MAX_COMMENT_CHARS = 300
 MAX_TAGS = 5
@@ -59,11 +62,22 @@ def check_eligibility(enrollment, actor_id: str):
 
 
 def check_window(enrollment, now: datetime):
-    """Review window: 14 days from course end_at; day 15 is too late."""
+    """Review window: [end_at, end_at + 336h], both ends inclusive.
+
+    Both bounds are checked:
+    - before end_at: the course has not ended yet, the window has not
+      opened -> 409 ACAD_REVIEW_WINDOW_NOT_OPEN;
+    - after end_at + 336h (14 days): the window has closed ->
+      409 ACAD_REVIEW_WINDOW_CLOSED.
+    Submitting after the course ends but before the deadline is allowed.
+    """
     end_at = enrollment["end_at"]
-    if now > end_at + timedelta(days=REVIEW_WINDOW_DAYS):
+    if now < end_at:
+        raise ReviewError(409, "ACAD_REVIEW_WINDOW_NOT_OPEN",
+                          "review window opens at course end")
+    if now > end_at + timedelta(hours=REVIEW_WINDOW_HOURS):
         raise ReviewError(409, "ACAD_REVIEW_WINDOW_CLOSED",
-                          "review window closed 14 days after course end")
+                          "review window closed 336 hours after course end")
 
 
 def check_duplicate(store, enrollment_id: str):

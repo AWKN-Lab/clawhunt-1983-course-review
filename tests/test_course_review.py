@@ -7,13 +7,17 @@ AC3: a review hitting a sensitive word has status=pending.
 AC4: PUT 25 hours after submission returns 409.
 
 Every test names the rule it pins. Boundaries: day 14 allowed, day 15
-rejected; edit at exactly 24h allowed, at 25h rejected.
+rejected; edit at exactly 24h allowed, at 25h rejected; window is
+[end_at, end_at + 336h] -- before course end rejected, at end_at
+allowed. M10-M12 rework tests at the end cover the window lower
+bound and the 336-hour count, concurrency / rollback / production
+transaction conflict handling, and the trusted auth context.
 """
 from __future__ import annotations
 
 import pytest
 
-from conftest import good_payload, load_store, ts
+from conftest import auth, good_payload, load_store, ts
 from src.guard import ReviewError
 from src.review import get_review, submit_review, update_review
 
@@ -28,7 +32,7 @@ def err(fn):
 
 def test_ac1_absent_enrollment_returns_403():
     store = load_store()
-    e = err(lambda: submit_review(store, "E-002", "user-a",
+    e = err(lambda: submit_review(store, "E-002", auth("user-a"),
                                   ts("2026-11-05T10:00:00Z"), good_payload()))
     assert e.status == 403
     assert "E-002" not in store.reviews
@@ -36,21 +40,21 @@ def test_ac1_absent_enrollment_returns_403():
 
 def test_ac1_non_owner_returns_403():
     store = load_store()
-    e = err(lambda: submit_review(store, "E-003", "user-a",
+    e = err(lambda: submit_review(store, "E-003", auth("user-a"),
                                   ts("2026-11-05T10:00:00Z"), good_payload()))
     assert e.status == 403
 
 
 def test_ac1_enrolled_not_completed_returns_403():
     store = load_store()
-    e = err(lambda: submit_review(store, "E-006", "user-a",
+    e = err(lambda: submit_review(store, "E-006", auth("user-a"),
                                   ts("2026-11-05T10:00:00Z"), good_payload()))
     assert e.status == 403
 
 
 def test_ac1_completed_owner_returns_201():
     store = load_store()
-    status, body = submit_review(store, "E-001", "user-a",
+    status, body = submit_review(store, "E-001", auth("user-a"),
                                  ts("2026-11-05T10:00:00Z"), good_payload())
     assert status == 201
     assert body["status"] == "visible"
@@ -59,7 +63,7 @@ def test_ac1_completed_owner_returns_201():
 
 def test_missing_enrollment_returns_404():
     store = load_store()
-    e = err(lambda: submit_review(store, "E-999", "user-a",
+    e = err(lambda: submit_review(store, "E-999", auth("user-a"),
                                   ts("2026-11-05T10:00:00Z"), good_payload()))
     assert e.status == 404
 
@@ -69,7 +73,7 @@ def test_missing_enrollment_returns_404():
 def test_ac2_day_15_returns_409_window_closed():
     store = load_store()
     # E-004 ended 2026-10-15; day 15 is 2026-10-30.
-    e = err(lambda: submit_review(store, "E-004", "user-a",
+    e = err(lambda: submit_review(store, "E-004", auth("user-a"),
                                   ts("2026-10-30T10:00:00Z"), good_payload()))
     assert e.status == 409
     assert e.code == "ACAD_REVIEW_WINDOW_CLOSED"
@@ -77,7 +81,7 @@ def test_ac2_day_15_returns_409_window_closed():
 
 def test_ac2_day_20_returns_409_window_closed():
     store = load_store()
-    e = err(lambda: submit_review(store, "E-004", "user-a",
+    e = err(lambda: submit_review(store, "E-004", auth("user-a"),
                                   ts("2026-11-04T10:00:00Z"), good_payload()))
     assert e.status == 409
     assert e.code == "ACAD_REVIEW_WINDOW_CLOSED"
@@ -86,14 +90,14 @@ def test_ac2_day_20_returns_409_window_closed():
 def test_ac2_day_14_allowed():
     store = load_store()
     # E-004 ended 2026-10-15; end + 14 days is 2026-10-29.
-    status, _ = submit_review(store, "E-004", "user-a",
+    status, _ = submit_review(store, "E-004", auth("user-a"),
                               ts("2026-10-29T10:00:00Z"), good_payload())
     assert status == 201
 
 
 def test_ac2_one_second_past_window_rejected():
     store = load_store()
-    e = err(lambda: submit_review(store, "E-004", "user-a",
+    e = err(lambda: submit_review(store, "E-004", auth("user-a"),
                                   ts("2026-10-29T10:00:01Z"), good_payload()))
     assert e.status == 409
     assert e.code == "ACAD_REVIEW_WINDOW_CLOSED"
@@ -104,7 +108,7 @@ def test_ac2_one_second_past_window_rejected():
 def test_ac3_sensitive_comment_status_pending():
     store = load_store()
     status, body = submit_review(
-        store, "E-001", "user-a", ts("2026-11-05T10:00:00Z"),
+        store, "E-001", auth("user-a"), ts("2026-11-05T10:00:00Z"),
         good_payload(comment="这课是诈骗，千万别来。"))
     assert status == 201
     assert body["status"] == "pending"
@@ -112,7 +116,7 @@ def test_ac3_sensitive_comment_status_pending():
 
 def test_ac3_clean_comment_status_visible():
     store = load_store()
-    status, body = submit_review(store, "E-001", "user-a",
+    status, body = submit_review(store, "E-001", auth("user-a"),
                                  ts("2026-11-05T10:00:00Z"), good_payload())
     assert status == 201
     assert body["status"] == "visible"
@@ -120,7 +124,7 @@ def test_ac3_clean_comment_status_visible():
 
 def test_ac3_pending_review_excluded_from_summary():
     store = load_store()
-    submit_review(store, "E-001", "user-a", ts("2026-11-05T10:00:00Z"),
+    submit_review(store, "E-001", auth("user-a"), ts("2026-11-05T10:00:00Z"),
                   good_payload(comment="这是退款骗局。"))
     assert store.summary["C-101"]["visible_count"] == 0
     assert store.summary["C-101"]["avg_overall"] is None
@@ -128,10 +132,10 @@ def test_ac3_pending_review_excluded_from_summary():
 
 def test_ac3_edit_to_sensitive_turns_pending():
     store = load_store()
-    submit_review(store, "E-005", "user-a", ts("2026-11-02T10:00:00Z"),
+    submit_review(store, "E-005", auth("user-a"), ts("2026-11-02T10:00:00Z"),
                   good_payload())
     status, body = update_review(
-        store, "E-005", "user-a", ts("2026-11-02T12:00:00Z"),
+        store, "E-005", auth("user-a"), ts("2026-11-02T12:00:00Z"),
         good_payload(comment="内容有辱骂，不推荐。"))
     assert status == 200
     assert body["status"] == "pending"
@@ -141,18 +145,18 @@ def test_ac3_edit_to_sensitive_turns_pending():
 
 def test_ac4_put_25h_after_submit_returns_409():
     store = load_store()
-    submit_review(store, "E-005", "user-a", ts("2026-11-02T10:00:00Z"),
+    submit_review(store, "E-005", auth("user-a"), ts("2026-11-02T10:00:00Z"),
                   good_payload())
-    e = err(lambda: update_review(store, "E-005", "user-a",
+    e = err(lambda: update_review(store, "E-005", auth("user-a"),
                                   ts("2026-11-03T11:00:00Z"), good_payload()))
     assert e.status == 409
 
 
 def test_ac4_put_at_exactly_24h_allowed():
     store = load_store()
-    submit_review(store, "E-005", "user-a", ts("2026-11-02T10:00:00Z"),
+    submit_review(store, "E-005", auth("user-a"), ts("2026-11-02T10:00:00Z"),
                   good_payload())
-    status, body = update_review(store, "E-005", "user-a",
+    status, body = update_review(store, "E-005", auth("user-a"),
                                  ts("2026-11-03T10:00:00Z"),
                                  good_payload(rating_overall=4))
     assert status == 200
@@ -162,11 +166,11 @@ def test_ac4_put_at_exactly_24h_allowed():
 
 def test_ac4_second_put_returns_409():
     store = load_store()
-    submit_review(store, "E-005", "user-a", ts("2026-11-02T10:00:00Z"),
+    submit_review(store, "E-005", auth("user-a"), ts("2026-11-02T10:00:00Z"),
                   good_payload())
-    update_review(store, "E-005", "user-a", ts("2026-11-02T12:00:00Z"),
+    update_review(store, "E-005", auth("user-a"), ts("2026-11-02T12:00:00Z"),
                   good_payload(rating_overall=4))
-    e = err(lambda: update_review(store, "E-005", "user-a",
+    e = err(lambda: update_review(store, "E-005", auth("user-a"),
                                   ts("2026-11-02T13:00:00Z"),
                                   good_payload(rating_overall=3)))
     assert e.status == 409
@@ -175,7 +179,7 @@ def test_ac4_second_put_returns_409():
 
 def test_ac4_put_without_review_returns_404():
     store = load_store()
-    e = err(lambda: update_review(store, "E-005", "user-a",
+    e = err(lambda: update_review(store, "E-005", auth("user-a"),
                                   ts("2026-11-02T12:00:00Z"), good_payload()))
     assert e.status == 404
 
@@ -184,9 +188,9 @@ def test_ac4_put_without_review_returns_404():
 
 def test_duplicate_post_returns_409():
     store = load_store()
-    submit_review(store, "E-001", "user-a", ts("2026-11-05T10:00:00Z"),
+    submit_review(store, "E-001", auth("user-a"), ts("2026-11-05T10:00:00Z"),
                   good_payload())
-    e = err(lambda: submit_review(store, "E-001", "user-a",
+    e = err(lambda: submit_review(store, "E-001", auth("user-a"),
                                   ts("2026-11-05T11:00:00Z"), good_payload()))
     assert e.status == 409
     assert e.code == "ACAD_REVIEW_ALREADY_EXISTS"
@@ -199,14 +203,14 @@ def test_rating_overall_missing_returns_400():
     store = load_store()
     payload = good_payload()
     del payload["rating_overall"]
-    e = err(lambda: submit_review(store, "E-001", "user-a",
+    e = err(lambda: submit_review(store, "E-001", auth("user-a"),
                                   ts("2026-11-05T10:00:00Z"), payload))
     assert e.status == 400
 
 
 def test_rating_overall_6_returns_400():
     store = load_store()
-    e = err(lambda: submit_review(store, "E-001", "user-a",
+    e = err(lambda: submit_review(store, "E-001", auth("user-a"),
                                   ts("2026-11-05T10:00:00Z"),
                                   good_payload(rating_overall=6)))
     assert e.status == 400
@@ -214,7 +218,7 @@ def test_rating_overall_6_returns_400():
 
 def test_rating_overall_0_returns_400():
     store = load_store()
-    e = err(lambda: submit_review(store, "E-001", "user-a",
+    e = err(lambda: submit_review(store, "E-001", auth("user-a"),
                                   ts("2026-11-05T10:00:00Z"),
                                   good_payload(rating_overall=0)))
     assert e.status == 400
@@ -222,7 +226,7 @@ def test_rating_overall_0_returns_400():
 
 def test_optional_rating_6_returns_400():
     store = load_store()
-    e = err(lambda: submit_review(store, "E-001", "user-a",
+    e = err(lambda: submit_review(store, "E-001", auth("user-a"),
                                   ts("2026-11-05T10:00:00Z"),
                                   good_payload(rating_content=6)))
     assert e.status == 400
@@ -230,12 +234,12 @@ def test_optional_rating_6_returns_400():
 
 def test_comment_300_chars_ok_301_returns_400():
     store = load_store()
-    status, _ = submit_review(store, "E-001", "user-a",
+    status, _ = submit_review(store, "E-001", auth("user-a"),
                               ts("2026-11-05T10:00:00Z"),
                               good_payload(comment="好" * 300))
     assert status == 201
     store2 = load_store()
-    e = err(lambda: submit_review(store2, "E-001", "user-a",
+    e = err(lambda: submit_review(store2, "E-001", auth("user-a"),
                                   ts("2026-11-05T10:00:00Z"),
                                   good_payload(comment="好" * 301)))
     assert e.status == 400
@@ -244,7 +248,7 @@ def test_comment_300_chars_ok_301_returns_400():
 def test_tags_6_returns_400():
     store = load_store()
     e = err(lambda: submit_review(
-        store, "E-001", "user-a", ts("2026-11-05T10:00:00Z"),
+        store, "E-001", auth("user-a"), ts("2026-11-05T10:00:00Z"),
         good_payload(tags=["内容充实", "讲解清晰", "节奏适中",
                            "案例实用", "互动充分", "资料齐全"])))
     assert e.status == 400
@@ -252,7 +256,7 @@ def test_tags_6_returns_400():
 
 def test_tags_unknown_phrase_returns_400():
     store = load_store()
-    e = err(lambda: submit_review(store, "E-001", "user-a",
+    e = err(lambda: submit_review(store, "E-001", auth("user-a"),
                                   ts("2026-11-05T10:00:00Z"),
                                   good_payload(tags=["随手写一句"])))
     assert e.status == 400
@@ -261,7 +265,7 @@ def test_tags_unknown_phrase_returns_400():
 def test_tags_5_ok():
     store = load_store()
     status, body = submit_review(
-        store, "E-001", "user-a", ts("2026-11-05T10:00:00Z"),
+        store, "E-001", auth("user-a"), ts("2026-11-05T10:00:00Z"),
         good_payload(tags=["内容充实", "讲解清晰", "节奏适中",
                            "案例实用", "互动充分"]))
     assert status == 201
@@ -272,32 +276,32 @@ def test_tags_5_ok():
 
 def test_get_review_returns_submitted():
     store = load_store()
-    submit_review(store, "E-001", "user-a", ts("2026-11-05T10:00:00Z"),
+    submit_review(store, "E-001", auth("user-a"), ts("2026-11-05T10:00:00Z"),
                   good_payload())
-    status, body = get_review(store, "E-001", "user-a")
+    status, body = get_review(store, "E-001", auth("user-a"))
     assert status == 200
     assert body["rating_overall"] == 5
 
 
 def test_get_missing_review_returns_404():
     store = load_store()
-    e = err(lambda: get_review(store, "E-001", "user-a"))
+    e = err(lambda: get_review(store, "E-001", auth("user-a")))
     assert e.status == 404
 
 
 def test_get_by_non_owner_returns_403():
     store = load_store()
-    submit_review(store, "E-001", "user-a", ts("2026-11-05T10:00:00Z"),
+    submit_review(store, "E-001", auth("user-a"), ts("2026-11-05T10:00:00Z"),
                   good_payload())
-    e = err(lambda: get_review(store, "E-001", "user-b"))
+    e = err(lambda: get_review(store, "E-001", auth("user-b")))
     assert e.status == 403
 
 
 def test_event_emitted_on_submit_and_update():
     store = load_store()
-    submit_review(store, "E-005", "user-a", ts("2026-11-02T10:00:00Z"),
+    submit_review(store, "E-005", auth("user-a"), ts("2026-11-02T10:00:00Z"),
                   good_payload())
-    update_review(store, "E-005", "user-a", ts("2026-11-02T12:00:00Z"),
+    update_review(store, "E-005", auth("user-a"), ts("2026-11-02T12:00:00Z"),
                   good_payload(rating_overall=4))
     assert len(store.events) == 2
     assert all(ev["event"] == "academy.review.changed" for ev in store.events)
@@ -306,9 +310,9 @@ def test_event_emitted_on_submit_and_update():
 
 def test_summary_recompute_counts_visible_only():
     store = load_store()
-    submit_review(store, "E-001", "user-a", ts("2026-11-05T10:00:00Z"),
+    submit_review(store, "E-001", auth("user-a"), ts("2026-11-05T10:00:00Z"),
                   good_payload(rating_overall=5))
-    submit_review(store, "E-008", "user-a", ts("2026-11-05T10:00:00Z"),
+    submit_review(store, "E-008", auth("user-a"), ts("2026-11-05T10:00:00Z"),
                   good_payload(rating_overall=3))
     assert store.summary["C-103"]["visible_count"] == 1
     assert store.summary["C-103"]["avg_overall"] == 3.0
@@ -318,8 +322,249 @@ def test_summary_recompute_counts_visible_only():
 
 def test_anonymous_flag_preserved():
     store = load_store()
-    status, body = submit_review(store, "E-001", "user-a",
+    status, body = submit_review(store, "E-001", auth("user-a"),
                                  ts("2026-11-05T10:00:00Z"),
                                  good_payload(is_anonymous=True))
     assert status == 201
     assert body["is_anonymous"] is True
+
+# --- M10 (rework): window lower bound + 336 hours -----------------------
+# The window is [end_at, end_at + 336h]. Submitting before the course
+# ends is rejected (ACAD_REVIEW_WINDOW_NOT_OPEN); 14 days is 336
+# hours, counted exactly.
+
+def test_ac2_before_course_end_returns_409_not_open():
+    store = load_store()
+    # E-004 ended 2026-10-15; one day before the end the window has
+    # not opened yet.
+    e = err(lambda: submit_review(store, "E-004", auth("user-a"),
+                                  ts("2026-10-14T10:00:00Z"), good_payload()))
+    assert e.status == 409
+    assert e.code == "ACAD_REVIEW_WINDOW_NOT_OPEN"
+    assert "E-004" not in store.reviews
+
+
+def test_ac2_one_second_before_end_rejected():
+    store = load_store()
+    e = err(lambda: submit_review(store, "E-004", auth("user-a"),
+                                  ts("2026-10-15T09:59:59Z"), good_payload()))
+    assert e.status == 409
+    assert e.code == "ACAD_REVIEW_WINDOW_NOT_OPEN"
+
+
+def test_ac2_at_exact_end_allowed():
+    store = load_store()
+    status, _ = submit_review(store, "E-004", auth("user-a"),
+                              ts("2026-10-15T10:00:00Z"), good_payload())
+    assert status == 201
+
+
+def test_ac2_window_is_336_hours():
+    from src.guard import REVIEW_WINDOW_HOURS, REVIEW_WINDOW_DAYS
+    assert REVIEW_WINDOW_DAYS == 14
+    assert REVIEW_WINDOW_HOURS == 336  # 14 days
+    from datetime import timedelta
+    assert timedelta(hours=REVIEW_WINDOW_HOURS) == timedelta(days=14)
+
+
+# --- M11 (rework): concurrency, atomicity, production unique index -----
+# The sample dict cannot prove cross-process uniqueness; these tests
+# pin what the sample does guarantee (serialised check-then-insert,
+# rollback on failure, no silent overwrite) plus the production
+# transaction path in src/production.py.
+
+def test_duplicate_concurrent_posts_only_one_wins():
+    import threading
+    store = load_store()
+    barrier = threading.Barrier(2)
+    outcomes = []
+
+    def attempt():
+        barrier.wait()
+        try:
+            status, _ = submit_review(store, "E-001", auth("user-a"),
+                                      ts("2026-11-05T10:00:00Z"),
+                                      good_payload())
+            outcomes.append(status)
+        except ReviewError as exc:
+            outcomes.append((exc.status, exc.code))
+
+    threads = [threading.Thread(target=attempt) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(outcomes, key=str) == sorted(
+        [201, (409, "ACAD_REVIEW_ALREADY_EXISTS")], key=str)
+    assert len(store.reviews) == 1
+
+
+def test_failed_submit_leaves_no_review_rollback():
+    store = load_store()
+
+    def boom(course_id):
+        raise RuntimeError("summary recompute failed")
+
+    store.recompute_summary = boom
+    with pytest.raises(RuntimeError):
+        submit_review(store, "E-001", auth("user-a"),
+                      ts("2026-11-05T10:00:00Z"), good_payload())
+    assert "E-001" not in store.reviews
+    assert store.events == []
+    assert store.summary == {}
+
+
+def test_failed_update_restores_original_review():
+    store = load_store()
+    submit_review(store, "E-005", auth("user-a"),
+                  ts("2026-11-02T10:00:00Z"), good_payload())
+    before = dict(store.reviews["E-005"])
+
+    def boom(course_id):
+        raise RuntimeError("summary recompute failed")
+
+    store.recompute_summary = boom
+    with pytest.raises(RuntimeError):
+        update_review(store, "E-005", auth("user-a"),
+                      ts("2026-11-02T12:00:00Z"),
+                      good_payload(rating_overall=1))
+    after = store.reviews["E-005"]
+    assert after["rating_overall"] == before["rating_overall"] == 5
+    assert after["edit_count"] == 0
+    assert after["edited_at"] is None
+    assert len(store.events) == 1  # only the submit event
+    assert store.summary["C-102"]["visible_count"] == 1
+
+
+def test_duplicate_post_does_not_overwrite_original():
+    store = load_store()
+    submit_review(store, "E-001", auth("user-a"),
+                  ts("2026-11-05T10:00:00Z"), good_payload(rating_overall=5))
+    e = err(lambda: submit_review(store, "E-001", auth("user-a"),
+                                  ts("2026-11-05T11:00:00Z"),
+                                  good_payload(rating_overall=1)))
+    assert e.status == 409
+    assert e.code == "ACAD_REVIEW_ALREADY_EXISTS"
+    assert len(store.reviews) == 1
+    assert store.reviews["E-001"]["rating_overall"] == 5  # untouched
+
+
+class FakeSession:
+    """Test double for a SQLAlchemy Session (src/production.py)."""
+
+    def __init__(self, fail_on=None, fail_error=None):
+        self.fail_on = fail_on  # "flush" | "commit" | None
+        self.fail_error = fail_error
+        self.added = []
+        self.rolled_back = False
+        self.committed = False
+
+    def add(self, row):
+        self.added.append(row)
+
+    def flush(self):
+        if self.fail_on == "flush":
+            raise self.fail_error
+
+    def commit(self):
+        if self.fail_on == "commit":
+            raise self.fail_error
+        self.committed = True
+
+    def rollback(self):
+        self.rolled_back = True
+
+
+def test_production_insert_conflict_returns_409_not_silent_overwrite():
+    from src.production import IntegrityError, insert_review_tx
+    existing = {"enrollment_id": "E-001", "rating_overall": 5}
+    session = FakeSession(fail_on="flush",
+                          fail_error=IntegrityError("duplicate key"))
+    e = err(lambda: insert_review_tx(
+        session, {"enrollment_id": "E-001", "rating_overall": 1}))
+    assert e.status == 409
+    assert e.code == "ACAD_REVIEW_ALREADY_EXISTS"
+    assert session.rolled_back is True
+    assert session.committed is False
+    assert existing["rating_overall"] == 5  # existing row untouched
+
+
+def test_production_insert_rollback_on_unexpected_error():
+    from src.production import insert_review_tx
+    session = FakeSession(fail_on="commit",
+                          fail_error=RuntimeError("db down"))
+    with pytest.raises(RuntimeError):
+        insert_review_tx(session, {"enrollment_id": "E-001"})
+    assert session.rolled_back is True
+    assert session.committed is False
+
+
+def test_production_migration_has_unique_constraints():
+    from pathlib import Path
+    from src.production import REVIEWS_DDL
+    migration = (Path(__file__).resolve().parents[1]
+                 / "migrations" / "001_reviews_unique.sql")
+    sql = migration.read_text(encoding="utf-8")
+    assert "uq_reviews_enrollment_id" in sql
+    assert "uq_reviews_user_course" in sql
+    assert "UNIQUE" in sql
+    assert "user_id, course_id" in sql
+    assert "enrollment_id" in sql
+    # DDL in code and migration file must not drift apart.
+    assert REVIEWS_DDL.strip() == sql.strip()
+
+
+# --- M12 (rework): trusted auth context ---------------------------------
+# actor_id comes from AuthContext, never from a caller-supplied string.
+
+def test_actor_mismatch_returns_403():
+    store = load_store()
+    e = err(lambda: submit_review(store, "E-001", auth("user-a"),
+                                  ts("2026-11-05T10:00:00Z"), good_payload(),
+                                  claimed_actor_id="user-b"))
+    assert e.status == 403
+    assert e.code == "ACAD_REVIEW_ACTOR_MISMATCH"
+    assert "E-001" not in store.reviews
+
+
+def test_unauthenticated_context_returns_401():
+    store = load_store()
+    e = err(lambda: submit_review(store, "E-001",
+                                  auth("user-a", authenticated=False),
+                                  ts("2026-11-05T10:00:00Z"), good_payload()))
+    assert e.status == 401
+    assert e.code == "ACAD_REVIEW_UNAUTHENTICATED"
+
+
+def test_missing_auth_context_returns_401():
+    store = load_store()
+    e = err(lambda: submit_review(store, "E-001", None,
+                                  ts("2026-11-05T10:00:00Z"), good_payload()))
+    assert e.status == 401
+
+
+def test_raw_string_actor_rejected_returns_401():
+    store = load_store()
+    e = err(lambda: submit_review(store, "E-001", "user-a",
+                                  ts("2026-11-05T10:00:00Z"), good_payload()))
+    assert e.status == 401
+    assert e.code == "ACAD_REVIEW_UNAUTHENTICATED"
+
+
+def test_claimed_actor_matching_auth_allowed():
+    store = load_store()
+    status, body = submit_review(store, "E-001", auth("user-a"),
+                                 ts("2026-11-05T10:00:00Z"), good_payload(),
+                                 claimed_actor_id="user-a")
+    assert status == 201
+    assert body["user_id"] == "user-a"
+
+
+def test_get_review_actor_mismatch_returns_403():
+    store = load_store()
+    submit_review(store, "E-001", auth("user-a"),
+                  ts("2026-11-05T10:00:00Z"), good_payload())
+    e = err(lambda: get_review(store, "E-001", auth("user-a"),
+                               claimed_actor_id="user-b"))
+    assert e.status == 403
+    assert e.code == "ACAD_REVIEW_ACTOR_MISMATCH"

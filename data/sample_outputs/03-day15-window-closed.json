@@ -4,6 +4,6 @@
   "error": {
     "status": 409,
     "code": "ACAD_REVIEW_WINDOW_CLOSED",
-    "message": "review window closed 14 days after course end"
+    "message": "review window closed 336 hours after course end"
   }
 }

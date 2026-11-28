@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
-from conftest import good_payload, load_store, ts  # noqa: E402
+from conftest import auth, good_payload, load_store, ts  # noqa: E402
 from src import guard  # noqa: E402
 from src.guard import ReviewError  # noqa: E402
 from src.review import submit_review, update_review  # noqa: E402
@@ -90,36 +90,36 @@ def main() -> int:
 
     # M1: eligibility removed, absent enrollment must 403 when guard is on.
     check("M1", "check_eligibility", _noop,
-          lambda: submit_review(load_store(), "E-002", "user-a",
+          lambda: submit_review(load_store(), "E-002", auth("user-a"),
                                 ts("2026-11-05T10:00:00Z"), good_payload()),
           403)
     # M2: window check removed, day-15 submit must 409 with the code.
     check("M2", "check_window", _noop,
-          lambda: submit_review(load_store(), "E-004", "user-a",
+          lambda: submit_review(load_store(), "E-004", auth("user-a"),
                                 ts("2026-10-30T10:00:00Z"), good_payload()),
           409, "ACAD_REVIEW_WINDOW_CLOSED")
     # M3: duplicate check removed, second POST must 409.
     def m3_bad():
         store = load_store()
-        submit_review(store, "E-001", "user-a",
+        submit_review(store, "E-001", auth("user-a"),
                       ts("2026-11-05T10:00:00Z"), good_payload())
-        submit_review(store, "E-001", "user-a",
+        submit_review(store, "E-001", auth("user-a"),
                       ts("2026-11-05T11:00:00Z"), good_payload())
     check("M3", "check_duplicate", _noop, m3_bad,
           409, "ACAD_REVIEW_ALREADY_EXISTS")
     # M4: edit-window check removed, PUT at 25h must 409.
     def m4_bad():
         store = load_store()
-        submit_review(store, "E-005", "user-a",
+        submit_review(store, "E-005", auth("user-a"),
                       ts("2026-11-02T10:00:00Z"), good_payload())
-        update_review(store, "E-005", "user-a",
+        update_review(store, "E-005", auth("user-a"),
                       ts("2026-11-03T11:00:00Z"), good_payload())
     check("M4", "check_edit_window", _noop, m4_bad, 409)
     # M5: sensitive scan removed, sensitive comment must be pending.
     def m5_bad():
         store = load_store()
         status, body = submit_review(
-            store, "E-001", "user-a", ts("2026-11-05T10:00:00Z"),
+            store, "E-001", auth("user-a"), ts("2026-11-05T10:00:00Z"),
             good_payload(comment="这课是诈骗，千万别来。"))
         if body["status"] != "visible":
             raise ReviewError(500, "MUTATION_UNEXPECTED",
@@ -138,7 +138,7 @@ def main() -> int:
     finally:
         setattr(guard, "review_status_for", original)
     store = load_store()
-    _, body = submit_review(store, "E-001", "user-a",
+    _, body = submit_review(store, "E-001", auth("user-a"),
                             ts("2026-11-05T10:00:00Z"),
                             good_payload(comment="这课是诈骗，千万别来。"))
     if slipped and body["status"] == "pending":
@@ -149,19 +149,19 @@ def main() -> int:
               % (slipped, body["status"]))
     # M6: payload validation removed, rating 6 must 400.
     check("M6", "check_payload", _noop,
-          lambda: submit_review(load_store(), "E-001", "user-a",
+          lambda: submit_review(load_store(), "E-001", auth("user-a"),
                                 ts("2026-11-05T10:00:00Z"),
                                 good_payload(rating_overall=6)),
           400)
     # M7: payload validation removed, 301-char comment must 400.
     check("M7", "check_payload", _noop,
-          lambda: submit_review(load_store(), "E-001", "user-a",
+          lambda: submit_review(load_store(), "E-001", auth("user-a"),
                                 ts("2026-11-05T10:00:00Z"),
                                 good_payload(comment="好" * 301)),
           400)
     # M8: payload validation removed, 6 tags must 400.
     check("M8", "check_payload", _noop,
-          lambda: submit_review(load_store(), "E-001", "user-a",
+          lambda: submit_review(load_store(), "E-001", auth("user-a"),
                                 ts("2026-11-05T10:00:00Z"),
                                 good_payload(tags=["内容充实", "讲解清晰",
                                                    "节奏适中", "案例实用",

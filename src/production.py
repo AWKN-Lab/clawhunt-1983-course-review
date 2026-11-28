@@ -58,6 +58,20 @@ application check:
    condition; after commit() the object is refreshed from the
    database, so the in-memory row matches the stored row and is
    clean.
+   (M24) mutate() itself runs inside the no_autoflush context,
+   and the stored counters are re-read after it returns: the
+   object is expired and refreshed, and the reloaded version /
+   edit_count must still equal the pre-mutate snapshot. A closure
+   that reset edit_count to 0 on an already-edited review and
+   flushed it would otherwise reopen the conditional UPDATE
+   (the flushed 0 matches WHERE edit_count = 0 again); the
+   re-check sees the stored count moved and rejects the edit
+   with 409 before the UPDATE runs, and the rollback undoes the
+   flushed reset. Formal wiring passes mutate() a controlled
+   pure data transform of the dict copy only -- never a callback
+   that captured a Session or a managed ORM object; the re-check
+   is defence in depth for a closure that broke that contract,
+   not a licence to pass one.
 
 insert_review_tx / update_review_tx below are the production
 pattern, written against a SQLAlchemy Session interface. The tests
@@ -69,7 +83,10 @@ increment and the rollback), and with a real SQLAlchemy Session
 over an independent in-memory SQLite database (proving the M23
 ORM behaviour: the callback only sees a dict copy, a hostile
 closure cannot write through, and the object comes back clean
-with the stored values).
+with the stored values; and the M24 counter-example: a closure
+that resets edit_count on an edited review and flushes it is
+caught by the post-mutate counter re-check and rejected with
+409, the stored row untouched).
 """
 from __future__ import annotations
 
@@ -132,6 +149,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_reviews_user_course
 # (M21) and the atomic count increment (M22). Keep byte-identical
 # to migrations/002_reviews_version.sql
 # (a test enforces this, as with REVIEWS_DDL / 001).
+# (M24) the stored counters are re-read after mutate() and must
+# still match the pre-mutate snapshot; see update_review_tx.
 VERSION_DDL = """-- S6-ACAD-030 optimistic lock for concurrent edits (M17), the
 -- one-edit rule (M21) and the atomic count increment (M22).
 -- PostgreSQL 16. Alembic migration file:
@@ -166,6 +185,10 @@ ALTER TABLE reviews ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1;
 # no second copy of the condition exists. (M23) The callback only
 # sees a dict copy of the row; field values for this UPDATE are
 # read from that copy, never from the managed ORM object.
+# (M24) Before this UPDATE runs, the stored version / edit_count
+# are re-read after mutate() and must still equal the pre-mutate
+# snapshot, so a closure that reset the count and flushed cannot
+# reopen the condition.
 UPDATE_REVIEW_SQL = (
     "UPDATE reviews SET rating_overall = :rating_overall, "
     "rating_content = :rating_content, "
@@ -241,7 +264,18 @@ def update_review_tx(session, review_row, mutate, expected_version):
     closure, so commit() cannot flush anything past the
     condition; after commit() the object is refreshed from the
     database, so the returned row carries the stored values and
-    is clean. Two concurrent transactions cannot both succeed:
+    is clean. (M24) mutate() itself runs inside the no_autoflush
+    context, and the stored counters are re-read after it returns
+    (expire + refresh, compared with the pre-mutate snapshot): a
+    closure that reset edit_count to 0 on an already-edited
+    review and flushed it would otherwise reopen the condition
+    (the flushed 0 matches WHERE edit_count = 0), so the
+    re-check rejects the edit with 409 before the UPDATE runs
+    and the rollback undoes the flushed reset. Formal wiring
+    passes mutate() a controlled pure data transform of the dict
+    copy only, never a callback that captured a Session or a
+    managed ORM object; the re-check is defence in depth, not a
+    licence to pass a capturing callback. Two concurrent transactions cannot both succeed:
     the second sees rowcount 0, rolls back and gets an explicit
     409 ACAD_REVIEW_CONFLICT, and the stored row keeps the
     winner's values. A second edit after a successful first edit
@@ -254,27 +288,49 @@ def update_review_tx(session, review_row, mutate, expected_version):
     """
     snapshot = {f: _field(review_row, f) for f in _UPDATE_FIELDS}
     snapshot["version"] = _field(review_row, "version")
+    # M24: counters as stored before mutate() runs. A closure that
+    # resets edit_count on an already-edited review and flushes it
+    # changes the stored row, not just the object; the post-mutate
+    # re-check below compares against this snapshot.
+    entry_version = snapshot["version"]
+    entry_edit_count = snapshot.get("edit_count")
     # M23: the callback only ever sees this independent dict copy.
     # The managed ORM object is never passed to mutate(), so the
     # callback cannot dirty it and cannot be handed the session.
     draft = dict(snapshot)
     try:
-        mutate(draft)
-        # edit_count is NOT sent as a parameter: the database
-        # increments it (M22: edit_count = edit_count + 1), so the
-        # stored count does not depend on the callback remembering
-        # to set it. Sending :edit_count would reintroduce the
-        # callback-dependent write. Field values come from the
-        # draft copy (M23), never from the managed ORM object.
-        params = {f: draft.get(f) for f in _UPDATE_FIELDS
-                  if f != "edit_count"}
-        params["id"] = _field(review_row, "id")
-        params["version"] = expected_version
-        # M23: no_autoflush is the mechanism that holds the
-        # pre-execute flush back for text() statements (see the
-        # module docstring); execution_options autoflush=False
-        # alone does not.
+        # M24: mutate() runs inside the no_autoflush context (it
+        # used to run outside it), and the stored counters are
+        # re-read before the UPDATE: expire discards any unflushed
+        # change a closure left on the object, refresh reloads the
+        # stored counters, and any move from the entry snapshot --
+        # e.g. edit_count reset to 0 and flushed -- rejects the
+        # edit with 409 before the condition can run. mutate() is
+        # a controlled pure data transform of the dict copy; the
+        # production wiring never passes a callback that captured
+        # a Session or a managed ORM object.
         with session.no_autoflush:
+            mutate(draft)
+            session.expire(review_row)
+            session.refresh(review_row)
+            if (_field(review_row, "version") != entry_version
+                    or _field(review_row, "edit_count")
+                    != entry_edit_count):
+                raise _UpdateConflict()
+            # edit_count is NOT sent as a parameter: the database
+            # increments it (M22: edit_count = edit_count + 1), so the
+            # stored count does not depend on the callback remembering
+            # to set it. Sending :edit_count would reintroduce the
+            # callback-dependent write. Field values come from the
+            # draft copy (M23), never from the managed ORM object.
+            params = {f: draft.get(f) for f in _UPDATE_FIELDS
+                      if f != "edit_count"}
+            params["id"] = _field(review_row, "id")
+            params["version"] = expected_version
+            # M23: no_autoflush is the mechanism that holds the
+            # pre-execute flush back for text() statements (see the
+            # module docstring); execution_options autoflush=False
+            # alone does not.
             result = session.execute(_stmt(UPDATE_REVIEW_SQL), params)
         if result.rowcount == 0:
             raise _UpdateConflict()

@@ -490,8 +490,12 @@ class FakeSession:
     that option as suppressing anything.) expire() records the
     call; refresh() reloads a dict row from the stored row, as a
     real refresh() reloads the ORM object from the database.
-    rollback() undoes an executed-but-uncommitted UPDATE, as a
-    real transaction rollback would.
+    (M24) update_review_tx expires and refreshes the row after
+    mutate() and before the UPDATE, so the reloaded version /
+    edit_count are the stored counters; this double models that
+    reload from its stored row. rollback() undoes an
+    executed-but-uncommitted UPDATE, as a real transaction
+    rollback would.
     """
 
     def __init__(self, fail_on=None, fail_error=None, row=None):
@@ -1229,10 +1233,60 @@ def test_m23_callback_gets_dict_copy():
                            expected_version=1)
     assert seen == {"is_dict": True, "is_working": False, "before": 5}
     assert session.used_no_autoflush is True
-    assert session.expired == [working]
-    assert session.refreshed == [working]
+    # M24 added a second expire + refresh before the UPDATE (the
+    # post-mutate counter re-check), so each ran twice.
+    assert session.expired == [working, working]
+    assert session.refreshed == [working, working]
     assert session.committed is True
     assert (row["rating_overall"], row["version"],
             row["edit_count"]) == (1, 2, 1)
     assert (stored["rating_overall"], stored["version"],
             stored["edit_count"]) == (1, 2, 1)
+
+# --- M24 (rework): mutate() inside no_autoflush; stored counters re-checked ---
+# The M23 fix still ran mutate(draft) OUTSIDE the no_autoflush
+# context, and its hostile test only reset rating/comment before
+# flushing -- the conditional UPDATE then overwrote those fields,
+# so the test passed. The gap: a closure that resets edit_count
+# to 0 on an already-edited review and flushes it rewrites the
+# stored count, so the same conditional UPDATE (WHERE version
+# and edit_count = 0) matches again and the second edit lands.
+# The fix: mutate() runs inside no_autoflush, and the stored
+# counters are re-read after it (expire + refresh) and compared
+# with the pre-mutate snapshot; any move rejects the edit with
+# 409 before the UPDATE runs, and the rollback undoes the
+# flushed reset. Formal wiring passes a controlled pure data
+# transform of the dict copy only, never a callback that captured
+# a Session or a managed ORM object. Counter-example below uses
+# a real SQLAlchemy Session over an independent in-memory SQLite
+# database (no customer production database is involved).
+
+def test_m24_real_session_reset_count_flush():
+    from src.production import update_review_tx
+    session, Review = _m23_real_session()
+    row = session.get(Review, "review-0001")
+    # First edit succeeds; the stored row is now (1, 2, 1).
+    update_review_tx(session, row, _mutate_omit_count,
+                     expected_version=1)
+    assert _m23_db_row(session) == (1, 2, 1)
+    # Second edit carries the fresh version, and a hostile closure
+    # resets the stored count to 0 and flushes it: the conditional
+    # UPDATE would match again, so the post-mutate counter
+    # re-check must reject it with 409 and the rollback must undo
+    # the flushed reset.
+
+    def _mutate_reset_count(draft):
+        draft["rating_overall"] = 3
+        draft["comment"] = "第二次修改。"
+        row.edit_count = 0
+        session.flush()
+
+    e = err(lambda: update_review_tx(session, row,
+                                     _mutate_reset_count,
+                                     expected_version=2))
+    assert e.status == 409
+    assert e.code == "ACAD_REVIEW_CONFLICT"
+    assert _m23_db_row(session) == (1, 2, 1)
+    assert (row.rating_overall, row.version,
+            row.edit_count) == (1, 2, 1)
+    assert row not in session.dirty

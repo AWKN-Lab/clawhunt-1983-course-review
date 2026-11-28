@@ -1,5 +1,5 @@
 3d8c5ebe3a31f1e05ee9c463c3d2bb3240681e8c8774060e8e4d7960ba3d0e4f  ./.gitignore
-4a97f9438b0749246c7f3e440d832722377a43343cc23ce9bfa6a37e3a1c12e0  ./README.md
+281c0cf04bfaf9ac0e73ac4584131a070a47547431203459d33b51b08b0289fe  ./README.md
 05d87867d24b350b2c58f3cf3eb6f056e1e7dbf2e370f9ae8a0e9fe05a3a2b37  ./data/fictional_samples.md
 6fa13a2c2484747e78875ab28bb68f14beb3d1d7574cc1a3c8fbddd17d57a07c  ./data/fixtures.json
 a9b00fcf3237713a03019ea7edc41b1ffdf4a8e6df9867d3dceaef0d0e6d6a6a  ./data/sample_outputs/01-happy-path.json
@@ -8,8 +8,8 @@ c19844992fce8e3c4b58218b6188415acebce883c16957a3baab26844e27b1b5  ./data/sample_
 fc43f49df1bd1f8a44a0b535e6fa72d4f33efc03c1dfff07321be3eb67ca5566  ./data/sample_outputs/04-put-25h-rejected.json
 bb5f368641aff69452891f9d07bab99132a9ca61d954af3af48d61ba751e1266  ./data/sample_outputs/05-duplicate-post.json
 bc780724351146df7953e7bd3cb12182335feb0b9f4b7a29fa0293b6eab6d840  ./evidence/mutation-check-20261129.log
-aaf56571974a70fcfd9533ea1aa35bc3f945f49c0fc3889651902cd4bb8dc763  ./evidence/pytest-20261129.log
-34fe2ace7acd6dfbb117915394de7f3575aa1e4aa8c75abeb44a28946c2f5942  ./evidence/setup-20261129.log
+97718f789adaf8dcf7d40c1aa510ff4eadd4e5831ca87173de4a57d1dda40801  ./evidence/pytest-20261129.log
+b7c36f89cc2a410f6a922c10afde189390a0ba67d48c90d2989448ea05458698  ./evidence/setup-20261129.log
 2828373e96b1cb19b0f4fdd7ffbdbd186f4f024c7d9b5736326993901f2bdfc7  ./evidence/window-check-20261129.log
 627dcf718dcb4a8c0716b82dd37c5064124efd34d6dc72315b3b711a6865cbbd  ./migrations/001_reviews_unique.sql
 1bb1ab4207e4afd224a657f75e42abdb2c666a5176b131ec5ba506d0a2d568d3  ./migrations/002_reviews_version.sql
@@ -21,8 +21,8 @@ bfdfacbc0b7b874598efbdca96fdce7241746584913f2336ffe80fcabdec2381  ./setup.sh
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ./src/__init__.py
 bec48472490e3f4ea50a3e9bef5ef3ae4f2810773836e798ffe981d4cd9fef9a  ./src/auth.py
 22a51687d1c73409cc37557fcff5b9e0889cef5d28db570270713a78e879c8cd  ./src/guard.py
-146ba0ea853551fd2623771ffe28af6ef9de358a4dcc8f3a2d5a8adb62fef805  ./src/production.py
+3c37ce7745c7e47583ba73ac0a88c35bb63f7b79ff9b78456c598b45011ec7f0  ./src/production.py
 7d23858834010f34144de339373340104791c8a696afcaa2e7546753d9128536  ./src/review.py
 bf2bff7afa688bb3105c1b9765561d379a10f0d9cb1dfe168a6be1bac8a7c67e  ./src/store.py
 136d9a042e19019e2d6faa5c448b28007d571e662ca10430d205e2b634b12353  ./tests/conftest.py
-d8f0b00197cbbf571ce8c85327f4704d6a48ec85b33da04ef387eb5f2711cc07  ./tests/test_course_review.py
+7fd157fb6213742a8f86b1bca93d3353592bdc5d788fdfe29ab5069fe71a0616  ./tests/test_course_review.py

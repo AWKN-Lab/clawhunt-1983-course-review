@@ -42,6 +42,9 @@ def good_payload(**overrides):
         "comment": "内容充实，讲解清晰，收获很大。",
         "tags": ["内容充实", "讲解清晰"],
         "is_anonymous": False,
+        # Optimistic-lock version the caller read (GET returns the
+        # current version; PUT must carry it). Submit ignores it.
+        "version": 1,
     }
     payload.update(overrides)
     return payload

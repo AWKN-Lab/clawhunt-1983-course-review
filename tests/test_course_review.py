@@ -170,9 +170,12 @@ def test_ac4_second_put_returns_409():
                   good_payload())
     update_review(store, "E-005", auth("user-a"), ts("2026-11-02T12:00:00Z"),
                   good_payload(rating_overall=4))
+    # The second PUT carries the fresh version (2) the first edit
+    # produced, so the version check passes and the edit-window rule
+    # is the one that rejects it.
     e = err(lambda: update_review(store, "E-005", auth("user-a"),
                                   ts("2026-11-02T13:00:00Z"),
-                                  good_payload(rating_overall=3)))
+                                  good_payload(rating_overall=3, version=2)))
     assert e.status == 409
     assert e.code == "ACAD_REVIEW_ALREADY_EDITED"
 
@@ -432,6 +435,8 @@ def test_failed_update_restores_original_review():
     assert after["rating_overall"] == before["rating_overall"] == 5
     assert after["edit_count"] == 0
     assert after["edited_at"] is None
+    assert after["version"] == 1  # failed edit never bumps version
+    assert after["version"] == before["version"]
     assert len(store.events) == 1  # only the submit event
     assert store.summary["C-102"]["visible_count"] == 1
 
@@ -449,15 +454,32 @@ def test_duplicate_post_does_not_overwrite_original():
     assert store.reviews["E-001"]["rating_overall"] == 5  # untouched
 
 
-class FakeSession:
-    """Test double for a SQLAlchemy Session (src/production.py)."""
+class _FakeResult:
+    """Test double for a SQLAlchemy Result (only rowcount is used)."""
 
-    def __init__(self, fail_on=None, fail_error=None):
+    def __init__(self, rowcount):
+        self.rowcount = rowcount
+
+
+class FakeSession:
+    """Test double for a SQLAlchemy Session (src/production.py).
+
+    row: the stored "database" row dict for execute(); the
+    conditional UPDATE only writes when params["version"] still
+    equals the stored version, then bumps it by 1 -- the same
+    semantics as UPDATE ... WHERE id = :id AND version = :version.
+    rollback() undoes an executed-but-uncommitted UPDATE, as a real
+    transaction rollback would.
+    """
+
+    def __init__(self, fail_on=None, fail_error=None, row=None):
         self.fail_on = fail_on  # "flush" | "commit" | None
         self.fail_error = fail_error
         self.added = []
         self.rolled_back = False
         self.committed = False
+        self.row = row
+        self._row_before = None
 
     def add(self, row):
         self.added.append(row)
@@ -473,6 +495,24 @@ class FakeSession:
 
     def rollback(self):
         self.rolled_back = True
+        if self._row_before is not None and self.row is not None:
+            self.row.clear()
+            self.row.update(self._row_before)
+            self._row_before = None
+
+    def execute(self, stmt, params=None):
+        params = params or {}
+        if self.row is None:
+            raise RuntimeError("no stored row for conditional update")
+        if params.get("version") != self.row.get("version"):
+            return _FakeResult(0)
+        self._row_before = dict(self.row)
+        for key, value in params.items():
+            if key in ("id", "version"):
+                continue
+            self.row[key] = value
+        self.row["version"] = self.row["version"] + 1
+        return _FakeResult(1)
 
 
 def test_production_insert_conflict_returns_409_not_silent_overwrite():
@@ -568,3 +608,175 @@ def test_get_review_actor_mismatch_returns_403():
                                claimed_actor_id="user-b"))
     assert e.status == 403
     assert e.code == "ACAD_REVIEW_ACTOR_MISMATCH"
+
+
+# --- M17 (rework): optimistic locking for concurrent edits ----------
+# Every review carries version (starts at 1, +1 per successful PUT).
+# GET returns the current version; the PUT body must carry the
+# version the caller read. A stale version is rejected with 409
+# ACAD_REVIEW_CONFLICT and the stored review is untouched. The
+# sample check (guard.check_version) mirrors the production
+# conditional UPDATE in src/production.py: UPDATE ... SET ...,
+# version = version + 1 WHERE id = :id AND version = :version,
+# rowcount 0 means conflict.
+
+def test_update_concurrent_edits_only_one_wins():
+    import threading
+    store = load_store()
+    submit_review(store, "E-005", auth("user-a"),
+                  ts("2026-11-02T10:00:00Z"), good_payload())
+    barrier = threading.Barrier(2)
+    outcomes = []
+
+    def attempt(rating):
+        barrier.wait()
+        try:
+            status, body = update_review(
+                store, "E-005", auth("user-a"), ts("2026-11-02T12:00:00Z"),
+                good_payload(rating_overall=rating))
+            outcomes.append((status, body["rating_overall"],
+                             body["version"]))
+        except ReviewError as exc:
+            outcomes.append((exc.status, exc.code))
+
+    threads = [threading.Thread(target=attempt, args=(rating,))
+               for rating in (4, 1)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    winners = [o for o in outcomes if o[0] == 200]
+    conflicts = [o for o in outcomes
+                 if o == (409, "ACAD_REVIEW_CONFLICT")]
+    assert len(winners) == 1
+    assert len(conflicts) == 1
+    stored = store.reviews["E-005"]
+    assert stored["rating_overall"] == winners[0][1]  # winner's content
+    assert stored["version"] == 2
+    assert stored["edit_count"] == 1
+    assert len(store.events) == 2  # submit + the one winning edit
+
+
+def test_update_stale_version_returns_409_conflict():
+    store = load_store()
+    submit_review(store, "E-005", auth("user-a"),
+                  ts("2026-11-02T10:00:00Z"), good_payload())
+    e = err(lambda: update_review(
+        store, "E-005", auth("user-a"), ts("2026-11-02T12:00:00Z"),
+        good_payload(rating_overall=1, version=99)))
+    assert e.status == 409
+    assert e.code == "ACAD_REVIEW_CONFLICT"
+    stored = store.reviews["E-005"]
+    assert stored["rating_overall"] == 5  # untouched
+    assert stored["version"] == 1
+    assert stored["edit_count"] == 0
+    assert stored["edited_at"] is None
+    assert len(store.events) == 1  # only the submit event
+
+
+def test_update_missing_version_returns_400():
+    store = load_store()
+    submit_review(store, "E-005", auth("user-a"),
+                  ts("2026-11-02T10:00:00Z"), good_payload())
+    payload = good_payload()
+    del payload["version"]
+    e = err(lambda: update_review(store, "E-005", auth("user-a"),
+                                  ts("2026-11-02T12:00:00Z"), payload))
+    assert e.status == 400
+    assert e.code == "ACAD_REVIEW_INVALID_INPUT"
+    assert store.reviews["E-005"]["version"] == 1
+
+
+def test_update_version_increments_on_success():
+    store = load_store()
+    _, submitted = submit_review(store, "E-005", auth("user-a"),
+                                 ts("2026-11-02T10:00:00Z"), good_payload())
+    assert submitted["version"] == 1
+    _, got = get_review(store, "E-005", auth("user-a"))
+    assert got["version"] == 1
+    status, body = update_review(store, "E-005", auth("user-a"),
+                                 ts("2026-11-02T12:00:00Z"),
+                                 good_payload(rating_overall=4, version=1))
+    assert status == 200
+    assert body["version"] == 2
+    assert body["edit_count"] == 1
+    _, got = get_review(store, "E-005", auth("user-a"))
+    assert got["version"] == 2
+    assert got["rating_overall"] == 4
+
+
+def _production_update_row():
+    return {"id": "review-0001", "enrollment_id": "E-005",
+            "rating_overall": 5, "rating_content": 4,
+            "rating_instructor": 5, "rating_organization": 4,
+            "comment": "内容充实。", "tags": ["内容充实"],
+            "is_anonymous": False, "status": "visible",
+            "submitted_at": None, "edited_at": None,
+            "edit_count": 0, "version": 1}
+
+
+def _mutate_to_rating_1(row):
+    row["rating_overall"] = 1
+    row["comment"] = "改后评价。"
+    row["edit_count"] = 1
+
+
+def test_production_update_conflict_returns_409():
+    from src.production import update_review_tx
+    stored = _production_update_row()
+    working = dict(stored)
+    session = FakeSession(row=stored)
+    e = err(lambda: update_review_tx(session, working, _mutate_to_rating_1,
+                                     expected_version=99))
+    assert e.status == 409
+    assert e.code == "ACAD_REVIEW_CONFLICT"
+    assert session.rolled_back is True
+    assert session.committed is False
+    assert stored["rating_overall"] == 5  # stored row untouched
+    assert stored["version"] == 1
+    assert working["rating_overall"] == 5  # in-memory row restored
+    assert working["version"] == 1
+
+
+def test_production_update_success_bumps_version():
+    from src.production import update_review_tx
+    stored = _production_update_row()
+    working = dict(stored)
+    session = FakeSession(row=stored)
+    row = update_review_tx(session, working, _mutate_to_rating_1,
+                           expected_version=1)
+    assert session.committed is True
+    assert session.rolled_back is False
+    assert stored["rating_overall"] == 1
+    assert stored["version"] == 2
+    assert row["version"] == 2
+    assert row["edit_count"] == 1
+
+
+def test_production_update_rollback_on_unexpected_error():
+    from src.production import update_review_tx
+    stored = _production_update_row()
+    working = dict(stored)
+    session = FakeSession(fail_on="commit",
+                          fail_error=RuntimeError("db down"), row=stored)
+    with pytest.raises(RuntimeError):
+        update_review_tx(session, working, _mutate_to_rating_1,
+                         expected_version=1)
+    assert session.rolled_back is True
+    assert session.committed is False
+    assert stored["rating_overall"] == 5  # rollback undid the UPDATE
+    assert stored["version"] == 1
+    assert working["rating_overall"] == 5  # in-memory row restored
+    assert working["version"] == 1
+
+
+def test_production_migration_version_column():
+    from pathlib import Path
+    from src.production import VERSION_DDL
+    migration = (Path(__file__).resolve().parents[1]
+                 / "migrations" / "002_reviews_version.sql")
+    sql = migration.read_text(encoding="utf-8")
+    assert "ALTER TABLE reviews ADD COLUMN" in sql
+    assert "version INTEGER NOT NULL DEFAULT 1" in sql
+    # DDL in code and migration file must not drift apart.
+    assert VERSION_DDL.strip() == sql.strip()

@@ -13,9 +13,11 @@ POST: auth context -> actor_id (else 401/403) -> enrollment exists
   -> sensitive scan (hit -> pending, else visible)
   -> emit academy.review.changed, recompute summary.
 PUT: auth context -> enrollment exists -> eligibility
-  -> review exists (else 404) -> edit window (once, within 24h,
-  else 409) -> payload validation -> re-scan sensitive words
-  -> emit event, recompute summary.
+  -> review exists (else 404) -> version check (PUT body must carry
+  the version read from GET; missing -> 400, stale -> 409
+  ACAD_REVIEW_CONFLICT) -> edit window (once, within 24h, else 409)
+  -> payload validation -> re-scan sensitive words -> emit event,
+  recompute summary. A successful PUT bumps version by 1.
 GET: auth context -> enrollment exists -> eligibility
   -> review exists (else 404).
 
@@ -29,7 +31,14 @@ inside one write lock, and the insert / edit plus event plus summary
 recompute are rolled back together if any step fails, so a failed
 write never leaves a half-written review behind. This lock only
 serialises one process; the production guarantee is the database
-unique index plus transaction in src/production.py.
+unique index plus transaction in src/production.py. Concurrent edits
+are guarded by optimistic locking: every review carries a version
+(starts at 1, +1 per successful PUT), the PUT body must carry the
+version the caller read, and a stale version is rejected with 409
+ACAD_REVIEW_CONFLICT -- the sample check (guard.check_version)
+mirrors the production conditional UPDATE in
+src/production.py, which only writes when the stored version still
+equals the caller's version.
 """
 from __future__ import annotations
 
@@ -58,6 +67,7 @@ def _public_review(review: dict) -> dict:
         "edited_at": (review["edited_at"].isoformat()
                       if review["edited_at"] else None),
         "edit_count": review["edit_count"],
+        "version": review["version"],
     }
 
 
@@ -94,6 +104,7 @@ def submit_review(store, enrollment_id: str, auth, now, payload: dict,
             "submitted_at": now,
             "edited_at": None,
             "edit_count": 0,
+            "version": 1,
         }
         try:
             store.reviews[enrollment_id] = review
@@ -120,6 +131,14 @@ def update_review(store, enrollment_id: str, auth, now, payload: dict,
         raise ReviewError(404, "ACAD_REVIEW_NOT_FOUND",
                           "no review for enrollment %s" % enrollment_id)
     with store.write_lock:
+        # Optimistic lock first: a stale writer gets 409
+        # ACAD_REVIEW_CONFLICT even when the edit window has also
+        # closed. A non-dict payload leaves expected_version None,
+        # which check_version rejects with 400; check_payload below
+        # raises the same 400 for a non-dict payload.
+        expected_version = (payload.get("version")
+                            if isinstance(payload, dict) else None)
+        guard.check_version(review, expected_version)
         guard.check_edit_window(review, now)
         guard.check_payload(payload)
         events_before = len(store.events)
@@ -136,11 +155,13 @@ def update_review(store, enrollment_id: str, auth, now, payload: dict,
             review["status"] = guard.review_status_for(review["comment"])
             review["edited_at"] = now
             review["edit_count"] += 1
+            review["version"] += 1
             store.emit_changed(enrollment_id, review["id"], "updated", now)
             store.recompute_summary(enrollment["course_id"])
         except Exception:
             # One modification is atomic: restore the previous review,
-            # drop the event, restore the summary.
+            # drop the event, restore the summary. The restore also
+            # puts version back, so a failed edit never bumps it.
             store.reviews[enrollment_id] = review_before
             del store.events[events_before:]
             store.summary = summary_before

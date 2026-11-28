@@ -12,7 +12,11 @@ nothing about two processes or two hosts. Production uniqueness
 rests on the database unique indexes (see
 migrations/001_reviews_unique.sql) plus a transaction that wraps
 the write, with a unique-violation conflict returning an explicit
-409 instead of silently overwriting.
+409 instead of silently overwriting. Concurrent edits are guarded
+by optimistic locking on top: each review carries version (starts
+at 1, +1 per successful PUT); the sample enforces it in
+guard.check_version, production enforces it with one conditional
+UPDATE (see src/production.py).
 """
 from __future__ import annotations
 

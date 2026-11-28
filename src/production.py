@@ -24,20 +24,46 @@ application check:
 3. The application-level duplicate check (guard.check_duplicate)
    stays as a fast-path pre-check only; the unique index is the
    enforcement that survives concurrent writers.
+4. Optimistic locking for concurrent edits (M17): the reviews table
+   carries a version integer (default 1, see VERSION_DDL /
+   migrations/002_reviews_version.sql). update_review_tx below is
+   one conditional UPDATE -- it only writes when the stored version
+   still equals the version the caller read, and bumps version by 1
+   in the same statement. rowcount 0 means another transaction
+   already modified the row: roll back and return 409
+   ACAD_REVIEW_CONFLICT, the stored row untouched. A plain mutate +
+   flush + commit without the condition (the pre-M17 shape) lets two
+   concurrent transactions both succeed and lose an update.
 
 insert_review_tx / update_review_tx below are the production
 pattern, written against a SQLAlchemy Session interface. The tests
 exercise them with a fake session that raises IntegrityError on a
-duplicate insert, proving the conflict path and the rollback.
+duplicate insert (proving the conflict path and the rollback) and
+that simulates the conditional UPDATE's rowcount for edits
+(proving the conflict path, the version bump and the rollback).
 """
 from __future__ import annotations
 
 try:  # SQLAlchemy is a production dependency, not a sample one.
+    from sqlalchemy import text as _sa_text
     from sqlalchemy.exc import IntegrityError
 except ImportError:  # pragma: no cover - sample runs without SQLAlchemy.
+    _sa_text = None
+
     class IntegrityError(Exception):
         """Stand-in for sqlalchemy.exc.IntegrityError when SQLAlchemy
         is not installed (sample-only fallback)."""
+
+
+class _UpdateConflict(Exception):
+    """Internal: the conditional UPDATE matched zero rows."""
+
+
+def _stmt(sql: str):
+    """Wrap raw SQL as a SQLAlchemy text() clause when SQLAlchemy is
+    available; otherwise pass the string through (the sample's fake
+    session accepts it)."""
+    return _sa_text(sql) if _sa_text is not None else sql
 
 
 from src.guard import ReviewError
@@ -73,6 +99,52 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_reviews_user_course
     ON reviews (user_id, course_id);
 """
 
+# Optimistic lock for concurrent edits (M17). Keep byte-identical to
+# migrations/002_reviews_version.sql (a test enforces this, as with
+# REVIEWS_DDL / 001).
+VERSION_DDL = """-- S6-ACAD-030 optimistic lock for concurrent edits (M17).
+-- PostgreSQL 16. Alembic migration file:
+-- migrations/002_reviews_version.sql
+-- Production update is one conditional UPDATE (see
+-- UPDATE_REVIEW_SQL below): the row is only written when its stored
+-- version still equals the version the caller read; rowcount 0
+-- means another transaction already modified the row: roll back
+-- and return 409 ACAD_REVIEW_CONFLICT, the stored row untouched.
+ALTER TABLE reviews ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1;
+"""
+
+# One conditional UPDATE: set the new field values and bump version
+# by 1, only when the stored version still equals the caller's.
+UPDATE_REVIEW_SQL = (
+    "UPDATE reviews SET rating_overall = :rating_overall, "
+    "rating_content = :rating_content, "
+    "rating_instructor = :rating_instructor, "
+    "rating_organization = :rating_organization, "
+    "comment = :comment, tags = :tags, is_anonymous = :is_anonymous, "
+    "status = :status, edited_at = :edited_at, edit_count = :edit_count, "
+    "version = version + 1 "
+    "WHERE id = :id AND version = :version"
+)
+
+_UPDATE_FIELDS = ("rating_overall", "rating_content", "rating_instructor",
+                  "rating_organization", "comment", "tags", "is_anonymous",
+                  "status", "edited_at", "edit_count")
+
+
+def _field(row, name):
+    """Read a field from a dict row or an ORM object alike."""
+    if isinstance(row, dict):
+        return row.get(name)
+    return getattr(row, name, None)
+
+
+def _set_field(row, name, value):
+    """Write a field to a dict row or an ORM object alike."""
+    if isinstance(row, dict):
+        row[name] = value
+    else:
+        setattr(row, name, value)
+
 
 def insert_review_tx(session, review_row):
     """Insert one review inside a transaction. Returns review_row.
@@ -98,20 +170,51 @@ def insert_review_tx(session, review_row):
     return review_row
 
 
-def update_review_tx(session, review_row, mutate):
-    """Apply one modification atomically inside a transaction.
+def update_review_tx(session, review_row, mutate, expected_version):
+    """Apply one modification as a single conditional UPDATE.
 
-    mutate(review_row) performs the field changes in memory; flush +
-    commit then persist them as one unit. If mutate, flush or commit
-    fails, the transaction is rolled back and the stored row keeps
-    its previous values -- a failed edit never leaves a half-edited
-    review behind.
+    session: a SQLAlchemy Session (execute / commit / rollback).
+    expected_version: the version the caller read (GET returns the
+    current version; the PUT body carries it). mutate(review_row)
+    performs the field changes in memory; the conditional UPDATE
+    then persists them only if the stored version still equals
+    expected_version, bumping version by 1 in the same statement.
+    Two concurrent transactions cannot both succeed: the second
+    sees rowcount 0, rolls back and gets an explicit 409
+    ACAD_REVIEW_CONFLICT, and the stored row keeps the winner's
+    values. On any failure the transaction is rolled back, the
+    in-memory row is restored to its previous values (so a failed
+    edit never bumps version), and the original error propagates
+    (or the explicit 409 for a conflict).
     """
+    snapshot = {f: _field(review_row, f) for f in _UPDATE_FIELDS}
+    snapshot["version"] = _field(review_row, "version")
     try:
         mutate(review_row)
-        session.flush()
+        params = {f: _field(review_row, f) for f in _UPDATE_FIELDS}
+        params["id"] = _field(review_row, "id")
+        params["version"] = expected_version
+        result = session.execute(_stmt(UPDATE_REVIEW_SQL), params)
+        if result.rowcount == 0:
+            raise _UpdateConflict()
         session.commit()
+    except _UpdateConflict:
+        session.rollback()
+        for f, v in snapshot.items():
+            _set_field(review_row, f, v)
+        raise ReviewError(409, "ACAD_REVIEW_CONFLICT",
+                          "review was modified by another transaction; "
+                          "re-read the review and retry with the new version")
+    except IntegrityError:
+        session.rollback()
+        for f, v in snapshot.items():
+            _set_field(review_row, f, v)
+        raise ReviewError(409, "ACAD_REVIEW_ALREADY_EXISTS",
+                          "one enrollment can only be reviewed once")
     except Exception:
         session.rollback()
+        for f, v in snapshot.items():
+            _set_field(review_row, f, v)
         raise
+    _set_field(review_row, "version", expected_version + 1)
     return review_row

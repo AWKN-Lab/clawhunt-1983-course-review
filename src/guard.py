@@ -96,6 +96,33 @@ def check_edit_window(review, now: datetime):
                           "edit window closed 24 hours after submission")
 
 
+def check_version(review, expected_version):
+    """Optimistic-lock check for PUT (M17).
+
+    expected_version is the version the caller read: GET returns the
+    current version and the PUT body must carry it. Missing or
+    non-integer -> 400; stale (not equal to the stored version) ->
+    409 ACAD_REVIEW_CONFLICT, and the stored review is left
+    untouched. The check runs before the edit-window check, so a
+    stale writer gets the conflict even when the edit window has
+    also closed; the caller re-reads and retries with the new
+    version. In production the same rule is one conditional UPDATE
+    (see src/production.py): WHERE id = :id AND version = :version,
+    rowcount 0 means conflict.
+    """
+    if (isinstance(expected_version, bool)
+            or not isinstance(expected_version, int)):
+        raise ReviewError(400, "ACAD_REVIEW_INVALID_INPUT",
+                          "version is required and must be an integer")
+    if expected_version < 1:
+        raise ReviewError(400, "ACAD_REVIEW_INVALID_INPUT",
+                          "version must be at least 1")
+    if expected_version != review["version"]:
+        raise ReviewError(409, "ACAD_REVIEW_CONFLICT",
+                          "review was modified by another transaction; "
+                          "re-read the review and retry with the new version")
+
+
 def _check_rating(value, field: str, required: bool):
     if value is None:
         if required:

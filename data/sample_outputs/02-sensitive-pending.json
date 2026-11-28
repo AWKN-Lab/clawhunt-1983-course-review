@@ -19,7 +19,8 @@
     "status": "pending",
     "submitted_at": "2026-11-05T10:00:00+00:00",
     "edited_at": null,
-    "edit_count": 0
+    "edit_count": 0,
+    "version": 1
   },
   "events": [
     {

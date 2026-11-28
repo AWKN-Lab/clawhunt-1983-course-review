@@ -1,0 +1,9 @@
+{
+  "scenario": "put-25h",
+  "http_status": 409,
+  "error": {
+    "status": 409,
+    "code": "ACAD_REVIEW_EDIT_WINDOW_CLOSED",
+    "message": "edit window closed 24 hours after submission"
+  }
+}

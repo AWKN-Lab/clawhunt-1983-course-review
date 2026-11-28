@@ -1,0 +1,9 @@
+{
+  "scenario": "day-15 submit",
+  "http_status": 409,
+  "error": {
+    "status": 409,
+    "code": "ACAD_REVIEW_WINDOW_CLOSED",
+    "message": "review window closed 14 days after course end"
+  }
+}

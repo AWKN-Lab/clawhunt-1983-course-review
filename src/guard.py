@@ -1,0 +1,150 @@
+"""Course review guards for S6-ACAD-030 (sample reference implementation).
+
+Each guard raises ReviewError when its rule is violated. The service in
+review.py calls these guards; the mutation self-proof disables one guard
+at a time (monkeypatch) to prove the guard is the thing that blocks the
+bad input, then restores it.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+REVIEW_WINDOW_DAYS = 14
+EDIT_WINDOW_HOURS = 24
+MAX_COMMENT_CHARS = 300
+MAX_TAGS = 5
+
+PRESET_TAGS = (
+    "内容充实",
+    "讲解清晰",
+    "节奏适中",
+    "案例实用",
+    "互动充分",
+    "资料齐全",
+    "收获很大",
+    "建议加餐",
+)
+
+# Sample sensitive-word list (fictional test tokens only, no real data).
+SENSITIVE_WORDS = ("诈骗", "退款骗局", "辱骂")
+
+
+class ReviewError(Exception):
+    """An API-shaped error: HTTP status + machine code + message."""
+
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def check_enrollment_exists(store, enrollment_id: str):
+    enrollment = store.enrollments.get(enrollment_id)
+    if enrollment is None:
+        raise ReviewError(404, "ACAD_ENROLLMENT_NOT_FOUND",
+                          "enrollment %s not found" % enrollment_id)
+    return enrollment
+
+
+def check_eligibility(enrollment, actor_id: str):
+    """Only the enrollee themself, with a completed enrollment, may review."""
+    if enrollment["user_id"] != actor_id:
+        raise ReviewError(403, "ACAD_REVIEW_NOT_OWNER",
+                          "only the enrollee themself may review")
+    if enrollment["status"] != "completed":
+        raise ReviewError(403, "ACAD_REVIEW_NOT_ELIGIBLE",
+                          "enrollment status %s cannot review"
+                          % enrollment["status"])
+
+
+def check_window(enrollment, now: datetime):
+    """Review window: 14 days from course end_at; day 15 is too late."""
+    end_at = enrollment["end_at"]
+    if now > end_at + timedelta(days=REVIEW_WINDOW_DAYS):
+        raise ReviewError(409, "ACAD_REVIEW_WINDOW_CLOSED",
+                          "review window closed 14 days after course end")
+
+
+def check_duplicate(store, enrollment_id: str):
+    if enrollment_id in store.reviews:
+        raise ReviewError(409, "ACAD_REVIEW_ALREADY_EXISTS",
+                          "one enrollment can only be reviewed once")
+
+
+def check_edit_window(review, now: datetime):
+    """PUT is allowed once, within 24 hours after submission."""
+    if review["edit_count"] >= 1:
+        raise ReviewError(409, "ACAD_REVIEW_ALREADY_EDITED",
+                          "a review can only be edited once")
+    if now > review["submitted_at"] + timedelta(hours=EDIT_WINDOW_HOURS):
+        raise ReviewError(409, "ACAD_REVIEW_EDIT_WINDOW_CLOSED",
+                          "edit window closed 24 hours after submission")
+
+
+def _check_rating(value, field: str, required: bool):
+    if value is None:
+        if required:
+            raise ReviewError(400, "ACAD_REVIEW_INVALID_INPUT",
+                              "%s is required" % field)
+        return
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ReviewError(400, "ACAD_REVIEW_INVALID_INPUT",
+                          "%s must be an integer" % field)
+    if value < 1 or value > 5:
+        raise ReviewError(400, "ACAD_REVIEW_INVALID_INPUT",
+                          "%s must be between 1 and 5" % field)
+
+
+def check_payload(payload: dict):
+    """Validate rating / comment / tags / is_anonymous fields."""
+    if not isinstance(payload, dict):
+        raise ReviewError(400, "ACAD_REVIEW_INVALID_INPUT",
+                          "payload must be an object")
+    _check_rating(payload.get("rating_overall"), "rating_overall", True)
+    for field in ("rating_content", "rating_instructor", "rating_organization"):
+        _check_rating(payload.get(field), field, False)
+    comment = payload.get("comment", "")
+    if comment is None:
+        comment = ""
+    if not isinstance(comment, str):
+        raise ReviewError(400, "ACAD_REVIEW_INVALID_INPUT",
+                          "comment must be a string")
+    if len(comment) > MAX_COMMENT_CHARS:
+        raise ReviewError(400, "ACAD_REVIEW_INVALID_INPUT",
+                          "comment must be at most 300 characters")
+    tags = payload.get("tags", [])
+    if tags is None:
+        tags = []
+    if not isinstance(tags, list) or any(not isinstance(t, str) for t in tags):
+        raise ReviewError(400, "ACAD_REVIEW_INVALID_INPUT",
+                          "tags must be a list of strings")
+    if len(tags) > MAX_TAGS:
+        raise ReviewError(400, "ACAD_REVIEW_INVALID_INPUT",
+                          "tags must be at most 5 items")
+    if len(set(tags)) != len(tags):
+        raise ReviewError(400, "ACAD_REVIEW_INVALID_INPUT",
+                          "tags must not repeat")
+    for tag in tags:
+        if tag not in PRESET_TAGS:
+            raise ReviewError(400, "ACAD_REVIEW_INVALID_INPUT",
+                              "tag %s is not a preset phrase" % tag)
+    is_anonymous = payload.get("is_anonymous", False)
+    if not isinstance(is_anonymous, bool):
+        raise ReviewError(400, "ACAD_REVIEW_INVALID_INPUT",
+                          "is_anonymous must be a boolean")
+
+
+def sensitive_scan(comment: str):
+    """Return the first sensitive word hit in comment, or None."""
+    if not comment:
+        return None
+    for word in SENSITIVE_WORDS:
+        if word in comment:
+            return word
+    return None
+
+
+def review_status_for(comment: str) -> str:
+    """Hit -> pending (human review); no hit -> visible."""
+    return "pending" if sensitive_scan(comment) is not None else "visible"

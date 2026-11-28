@@ -1,0 +1,9 @@
+{
+  "scenario": "duplicate post",
+  "http_status": 409,
+  "error": {
+    "status": 409,
+    "code": "ACAD_REVIEW_ALREADY_EXISTS",
+    "message": "one enrollment can only be reviewed once"
+  }
+}

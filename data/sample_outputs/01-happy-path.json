@@ -1,0 +1,39 @@
+{
+  "scenario": "happy-path submit",
+  "http_status": 201,
+  "body": {
+    "id": "review-0001",
+    "enrollment_id": "E-001",
+    "course_id": "C-101",
+    "user_id": "user-a",
+    "rating_overall": 5,
+    "rating_content": 4,
+    "rating_instructor": 5,
+    "rating_organization": 4,
+    "comment": "内容充实，讲解清晰，收获很大。",
+    "tags": [
+      "内容充实",
+      "讲解清晰"
+    ],
+    "is_anonymous": false,
+    "status": "visible",
+    "submitted_at": "2026-11-05T10:00:00+00:00",
+    "edited_at": null,
+    "edit_count": 0
+  },
+  "events": [
+    {
+      "event": "academy.review.changed",
+      "enrollment_id": "E-001",
+      "review_id": "review-0001",
+      "action": "submitted",
+      "at": "2026-11-05T10:00:00+00:00"
+    }
+  ],
+  "summary": {
+    "C-101": {
+      "visible_count": 1,
+      "avg_overall": 5.0
+    }
+  }
+}

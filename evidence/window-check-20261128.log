@@ -1,0 +1,5 @@
+window day 14 allowed: OK
+window day 15 rejected: OK (got 409 ACAD_REVIEW_WINDOW_CLOSED)
+edit at 24h allowed: OK
+edit at 25h rejected: OK (got 409 ACAD_REVIEW_EDIT_WINDOW_CLOSED)
+WINDOW CHECK: PASS (4/4 cases)

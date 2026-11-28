@@ -1,0 +1,54 @@
+no interpreter with pytest; creating .venv and installing...
+  WARNING: Retrying (Retry(total=4, connect=None, read=None, redirect=None, status=None)) after connection broken by 'ProxyError('Cannot connect to proxy.', RemoteDisconnected('Remote end closed connection without response'))': /packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl.metadata
+  WARNING: Retrying (Retry(total=4, connect=None, read=None, redirect=None, status=None)) after connection broken by 'ProxyError('Cannot connect to proxy.', RemoteDisconnected('Remote end closed connection without response'))': /packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl.metadata
+  WARNING: Retrying (Retry(total=4, connect=None, read=None, redirect=None, status=None)) after connection broken by 'ProxyError('Cannot connect to proxy.', RemoteDisconnected('Remote end closed connection without response'))': /packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl.metadata
+  WARNING: Retrying (Retry(total=4, connect=None, read=None, redirect=None, status=None)) after connection broken by 'ProxyError('Cannot connect to proxy.', RemoteDisconnected('Remote end closed connection without response'))': /packages/71/46/17f022dd3e953bf20a04a028a21ec746d942f8d2af30fa0f124fa0e6a684/pygments-2.21.0-py3-none-any.whl.metadata
+WARNING: Retrying (Retry(total=4, connect=None, read=None, redirect=None, status=None)) after connection broken by 'ProxyError('Cannot connect to proxy.', RemoteDisconnected('Remote end closed connection without response'))': /packages/51/39/1f5d8c8877a0fa327db959c19341d4be61660de1ab6b7391f9eb805bcd67/pytest-9.2.0-py3-none-any.whl
+WARNING: Retrying (Retry(total=4, connect=None, read=None, redirect=None, status=None)) after connection broken by 'ProxyError('Cannot connect to proxy.', RemoteDisconnected('Remote end closed connection without response'))': /packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl
+WARNING: Retrying (Retry(total=4, connect=None, read=None, redirect=None, status=None)) after connection broken by 'ProxyError('Cannot connect to proxy.', RemoteDisconnected('Remote end closed connection without response'))': /packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl
+WARNING: Retrying (Retry(total=4, connect=None, read=None, redirect=None, status=None)) after connection broken by 'ProxyError('Cannot connect to proxy.', RemoteDisconnected('Remote end closed connection without response'))': /packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl
+WARNING: Retrying (Retry(total=4, connect=None, read=None, redirect=None, status=None)) after connection broken by 'ProxyError('Cannot connect to proxy.', RemoteDisconnected('Remote end closed connection without response'))': /packages/71/46/17f022dd3e953bf20a04a028a21ec746d942f8d2af30fa0f124fa0e6a684/pygments-2.21.0-py3-none-any.whl
+== 1/4 pytest ==
+................................                                         [100%]
+32 passed in 0.15s
+== 2/4 mutation check ==
+M1: CAUGHT (guard disabled -> slips through; guard on -> 403 ACAD_REVIEW_NOT_ELIGIBLE)
+M2: CAUGHT (guard disabled -> slips through; guard on -> 409 ACAD_REVIEW_WINDOW_CLOSED)
+M3: CAUGHT (guard disabled -> slips through; guard on -> 409 ACAD_REVIEW_ALREADY_EXISTS)
+M4: CAUGHT (guard disabled -> slips through; guard on -> 409 ACAD_REVIEW_EDIT_WINDOW_CLOSED)
+M5: CAUGHT (scan disabled -> visible; scan on -> pending)
+M6: CAUGHT (guard disabled -> slips through; guard on -> 400 ACAD_REVIEW_INVALID_INPUT)
+M7: CAUGHT (guard disabled -> slips through; guard on -> 400 ACAD_REVIEW_INVALID_INPUT)
+M8: CAUGHT (guard disabled -> slips through; guard on -> 400 ACAD_REVIEW_INVALID_INPUT)
+MUTATION CHECK: PASS (8/8 caught)
+== 3/4 window guard check ==
+window day 14 allowed: OK
+window day 15 rejected: OK (got 409 ACAD_REVIEW_WINDOW_CLOSED)
+edit at 24h allowed: OK
+edit at 25h rejected: OK (got 409 ACAD_REVIEW_EDIT_WINDOW_CLOSED)
+WINDOW CHECK: PASS (4/4 cases)
+== 4/4 MANIFEST check ==
+./.gitignore: OK
+./README.md: OK
+./data/fictional_samples.md: OK
+./data/fixtures.json: OK
+./data/sample_outputs/01-happy-path.json: OK
+./data/sample_outputs/02-sensitive-pending.json: OK
+./data/sample_outputs/03-day15-window-closed.json: OK
+./data/sample_outputs/04-put-25h-rejected.json: OK
+./data/sample_outputs/05-duplicate-post.json: OK
+./evidence/mutation-check-20261128.log: OK
+./evidence/pytest-20261128.log: OK
+./evidence/window-check-20261128.log: OK
+./requirements.txt: OK
+./scripts/check_window.py: OK
+./scripts/generate_samples.py: OK
+./scripts/mutation_check.py: OK
+./setup.sh: OK
+./src/__init__.py: OK
+./src/guard.py: OK
+./src/review.py: OK
+./src/store.py: OK
+./tests/conftest.py: OK
+./tests/test_course_review.py: OK
+SELFTEST: PASS

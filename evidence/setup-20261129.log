@@ -32,6 +32,7 @@ WINDOW CHECK: PASS (6/6 cases)
 ./data/sample_outputs/05-duplicate-post.json: OK
 ./evidence/mutation-check-20261129.log: OK
 ./evidence/pytest-20261129.log: OK
+./evidence/setup-20261129.log: OK
 ./evidence/window-check-20261129.log: OK
 ./migrations/001_reviews_unique.sql: OK
 ./migrations/002_reviews_version.sql: OK

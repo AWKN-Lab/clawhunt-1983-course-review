@@ -811,7 +811,7 @@ def test_production_migration_version_column():
 # layers, the stored review untouched, edit_count still 1. Positive
 # control: the first edit still succeeds (version + 1, edit_count 1).
 
-def test_m21_second_put_fresh_version_returns_409_conflict():
+def test_m21_second_put_fresh_version_409():
     store = load_store()
     submit_review(store, "E-005", auth("user-a"),
                   ts("2026-11-02T10:00:00Z"), good_payload())
@@ -854,7 +854,7 @@ def test_production_m21_first_update_succeeds():
     assert stored["rating_overall"] == 1
 
 
-def test_production_m21_second_update_fresh_version_returns_409():
+def test_m21_prod_second_update_409():
     from src.production import update_review_tx
     stored = _production_update_row()
     working = dict(stored)

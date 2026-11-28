@@ -8,8 +8,8 @@ c19844992fce8e3c4b58218b6188415acebce883c16957a3baab26844e27b1b5  ./data/sample_
 fc43f49df1bd1f8a44a0b535e6fa72d4f33efc03c1dfff07321be3eb67ca5566  ./data/sample_outputs/04-put-25h-rejected.json
 bb5f368641aff69452891f9d07bab99132a9ca61d954af3af48d61ba751e1266  ./data/sample_outputs/05-duplicate-post.json
 9e757bd74f1573035c3d7ef3b8f9b8f107a7f14f42190ec55c9c161c16953c1e  ./evidence/mutation-check-20261129.log
-60b80f01f64f0766f562d107aba484db8efa6e0349a70bff73ebfa2c37473208  ./evidence/pytest-20261129.log
-6bc6839bceb620527f5d58abeea038f40296be7e61ab8b8a2a10efc58ae735cb  ./evidence/setup-20261129.log
+dd32905f371391811815dc1c5743dd166d77e560be9d5407e8a5c2bc5a30c0ef  ./evidence/pytest-20261129.log
+2f9ae7bf9f3d2cfba3ff3c6bcdb7d0bc6178d207198ab15420ca402217c893c4  ./evidence/setup-20261129.log
 747378521dab62b0baea075b3bd11b7be5eaba7a78dcc73fda0e66d51fa8cb56  ./evidence/window-check-20261129.log
 627dcf718dcb4a8c0716b82dd37c5064124efd34d6dc72315b3b711a6865cbbd  ./migrations/001_reviews_unique.sql
 407f62b6ca714980e6288f7d5cbb510ff700bab477f4138a40e8219ba08b3bd8  ./migrations/002_reviews_version.sql
@@ -25,4 +25,4 @@ bec48472490e3f4ea50a3e9bef5ef3ae4f2810773836e798ffe981d4cd9fef9a  ./src/auth.py
 7d23858834010f34144de339373340104791c8a696afcaa2e7546753d9128536  ./src/review.py
 bf2bff7afa688bb3105c1b9765561d379a10f0d9cb1dfe168a6be1bac8a7c67e  ./src/store.py
 136d9a042e19019e2d6faa5c448b28007d571e662ca10430d205e2b634b12353  ./tests/conftest.py
-2800f2a1eba7733c5c187c89c641609fe913eeedf7800930654629e9007da926  ./tests/test_course_review.py
+0f712397d9874d81a322460fd06727d8910ed73ffd6f4fcc2ec66a9e932dc4b6  ./tests/test_course_review.py
